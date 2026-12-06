@@ -31,10 +31,18 @@ if [ "${1:-}" = "--install" ]; then
         exit 1
     fi
 
-    # sudo works without a password prompt, or we have a terminal to ask on.
-    # Asked once; the answer is reused by every privileged step.
+    # The root pstore helper drops privileges with util-linux setpriv.
+    if [ ! -x "${FD_SETPRIV_BIN:-/usr/bin/setpriv}" ]; then
+        echo "  [FAIL] ${FD_SETPRIV_BIN:-/usr/bin/setpriv} not found (package util-linux)."
+        echo "         fd-pstore-dump requires it; install util-linux and re-run --install."
+        exit 1
+    fi
+
+    # sudo works from cached credentials, or we have a terminal to ask on.
+    # The shipped sudoers drop-in pins exact commands, so a bare probe such as
+    # "sudo -n true" says nothing about it; "sudo -v" only asks for credentials.
     HAVE_SUDO=0
-    if sudo -n true 2>/dev/null || { [ -t 0 ] && sudo -v; }; then HAVE_SUDO=1; fi
+    if sudo -n -v 2>/dev/null || { [ -t 0 ] && sudo -v; }; then HAVE_SUDO=1; fi
 
     SYSTEMD_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
     SUDOERS_SRC="$SCRIPT_DIR/sudoers-freeze-diag"
@@ -58,43 +66,47 @@ if [ "${1:-}" = "--install" ]; then
             # copy, then rename into place: no window to swap the file after checking.
             STAGE="/etc/sudoers.d/.freeze-diag.new"
             if sudo install -m 0440 -o root -g root "$SUDOERS_TMP" "$STAGE" \
-                && sudo visudo -cf "$STAGE" > /dev/null; then
-                sudo mv -f "$STAGE" "$SUDOERS_DST"
+                && sudo visudo -cf "$STAGE" > /dev/null \
+                && sudo mv -f "$STAGE" "$SUDOERS_DST"; then
                 echo "  [OK] Installed. Allows passwordless: dmesg, journalctl, tee debug_mask"
             else
-                sudo rm -f "$STAGE"
+                sudo rm -f "$STAGE" || true
                 echo "  [FAIL] sudoers install or validation failed; nothing changed."
             fi
         fi
     else
         echo "  [WARN] sudo required but not available."
         echo "         Re-run this installer from a terminal, or as root:"
-        echo "         t=\$(mktemp) && sed 's/<USERNAME>/$TARGET_USER/' $SUDOERS_SRC > \"\$t\" \\"
+        echo "         t=\$(mktemp) && sed 's/<USERNAME>/$TARGET_USER/' $(printf '%q' "$SUDOERS_SRC") > \"\$t\" \\"
         echo "           && visudo -cf \"\$t\" && install -m 0440 \"\$t\" $SUDOERS_DST"
-    fi
-
-    # Verify sudoers works (drop cached credentials so this tests the drop-in)
-    sudo -k 2>/dev/null || true
-    if sudo -n dmesg > /dev/null 2>&1; then
-        echo "  [OK] sudo dmesg works — kernel log capture enabled"
-    else
-        echo "  [INFO] sudo dmesg not available — kernel capture will be disabled"
-        echo "         (collectors still run fine without it)"
     fi
 
     # ---- Install pstore dump helper (root-owned) ----
     PSTORE_SRC="$SCRIPT_DIR/bin/fd-pstore-dump"
-    PSTORE_DST="${FD_PSTORE_DUMP_BIN:-/usr/local/bin/fd-pstore-dump}"
+    PSTORE_DST="/usr/local/bin/fd-pstore-dump"   # fixed: must match the sudoers rule
     if [ -f "$PSTORE_SRC" ]; then
         if cmp -s "$PSTORE_SRC" "$PSTORE_DST" 2>/dev/null; then
             echo "  [SKIP] pstore helper up-to-date: $PSTORE_DST"
         elif [ "$HAVE_SUDO" -eq 1 ]; then
-            sudo install -m 0755 -o root -g root "$PSTORE_SRC" "$PSTORE_DST"
-            echo "  [OK] Installed $PSTORE_DST (panic records become harvestable)"
+            if sudo install -m 0755 -o root -g root "$PSTORE_SRC" "$PSTORE_DST"; then
+                echo "  [OK] Installed $PSTORE_DST (panic records become harvestable)"
+            else
+                echo "  [FAIL] Could not install $PSTORE_DST; panic records will not be harvested."
+            fi
         else
             echo "  [WARN] Could not install $PSTORE_DST (needs sudo). Run manually:"
-            echo "         sudo cp $PSTORE_SRC $PSTORE_DST && sudo chmod 0755 $PSTORE_DST"
+            echo "         sudo install -m 0755 -o root -g root $(printf '%q' "$PSTORE_SRC") $PSTORE_DST"
         fi
+    fi
+
+    # Verify the drop-in works. Cached credentials are dropped only now, after
+    # every privileged step, so this tests the NOPASSWD rule itself.
+    sudo -k 2>/dev/null || true
+    if sudo -n /usr/bin/dmesg --time-format iso > /dev/null 2>&1; then
+        echo "  [OK] sudo dmesg works — kernel log capture enabled"
+    else
+        echo "  [INFO] sudo dmesg not available — kernel capture will be disabled"
+        echo "         (collectors still run fine without it)"
     fi
     echo ""
 
@@ -102,9 +114,20 @@ if [ "${1:-}" = "--install" ]; then
     echo "── Step 2/4: systemd user service ──"
     mkdir -p "$SYSTEMD_DIR"
 
-    # Point the unit at the directory this script runs from
+    # Point the unit at the directory this script runs from. The path is
+    # escaped for systemd (it sits inside double quotes, where backslash,
+    # double quote, % and $ are special). Done with bash expansion rather than
+    # sed so that &, | and \ in the path cannot corrupt the replacement.
+    shopt -u patsub_replacement 2>/dev/null || true
+    UNIT_DIR="$SCRIPT_DIR"
+    UNIT_DIR="${UNIT_DIR//\\/\\\\}"
+    UNIT_DIR="${UNIT_DIR//\"/\\\"}"
+    UNIT_DIR="${UNIT_DIR//%/%%}"
+    UNIT_DIR="${UNIT_DIR//\$/\$\$}"
+    UNIT_TEXT="$(cat "$SERVICE_SRC"; echo x)"
+    UNIT_TEXT="${UNIT_TEXT%x}"
     SERVICE_TMP="$(mktemp)"
-    sed "s|%h/.local/share/freeze-diag|$SCRIPT_DIR|g" "$SERVICE_SRC" > "$SERVICE_TMP"
+    printf '%s' "${UNIT_TEXT//%h\/.local\/share\/freeze-diag/$UNIT_DIR}" > "$SERVICE_TMP"
     SERVICE_SRC="$SERVICE_TMP"
 
     if [ -f "$SERVICE_DST" ]; then
@@ -125,26 +148,35 @@ if [ "${1:-}" = "--install" ]; then
 
     # ---- Step 3: Reload and enable ----
     echo "── Step 3/4: enable and start ──"
-    systemctl --user daemon-reload
+    if ! systemctl --user daemon-reload; then
+        echo "  [FAIL] Cannot reach the systemd user manager (no user session bus?)."
+        echo "         Log in through a normal session and re-run --install, or run the"
+        echo "         collectors directly: bash $(printf '%q' "$SCRIPT_DIR/diag-start.sh")"
+        exit 1
+    fi
 
     if systemctl --user is-enabled freeze-diag.service > /dev/null 2>&1; then
         echo "  [SKIP] Service already enabled"
-    else
-        systemctl --user enable freeze-diag.service
+    elif systemctl --user enable freeze-diag.service; then
         echo "  [OK] Service enabled — auto-starts at login"
+    else
+        echo "  [FAIL] Could not enable freeze-diag.service"
+        exit 1
     fi
 
     if systemctl --user is-active freeze-diag.service > /dev/null 2>&1; then
         echo "  [SKIP] Service already running"
-    else
-        systemctl --user start freeze-diag.service
+    elif systemctl --user start freeze-diag.service; then
         echo "  [OK] Service started — collectors are now running"
+    else
+        echo "  [FAIL] Could not start freeze-diag.service"
+        exit 1
     fi
     echo ""
 
     # ---- Step 4: Verification ----
     echo "── Step 4/4: verify ──"
-    sleep 2
+    sleep "${FD_INSTALL_VERIFY_WAIT:-2}"
     if systemctl --user is-active freeze-diag.service > /dev/null 2>&1; then
         echo "  [OK] freeze-diag.service is ACTIVE"
         echo ""
@@ -181,16 +213,22 @@ if [ "${1:-}" = "--uninstall" ]; then
 
     SYSTEMD_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
     SUDOERS_DST="/etc/sudoers.d/freeze-diag"
+    PSTORE_DST="/usr/local/bin/fd-pstore-dump"
     SERVICE_DST="$SYSTEMD_DIR/freeze-diag.service"
     SERVICE_NAME="freeze-diag.service"
 
     # ---- Step 1: Stop service ----
     echo "── Step 1/4: stop service ──"
     if systemctl --user is-active "$SERVICE_NAME" > /dev/null 2>&1; then
-        systemctl --user stop "$SERVICE_NAME"
+        systemctl --user stop "$SERVICE_NAME" || true
         echo "  [OK] Service stopped"
     else
         echo "  [SKIP] Service not running"
+    fi
+    # Collectors started by hand (no service) would be orphaned once their
+    # pidfiles are deleted below, so stop them properly first.
+    if compgen -G "$FD_PID_DIR/freeze-diag-*.pid" > /dev/null; then
+        bash "$SCRIPT_DIR/diag-stop.sh" > /dev/null 2>&1 || true
     fi
 
     # ---- Step 2: Disable and remove service ----
@@ -211,19 +249,22 @@ if [ "${1:-}" = "--uninstall" ]; then
     fi
     echo ""
 
-    # ---- Step 3: Remove sudoers ----
-    echo "── Step 3/4: remove sudoers drop-in ──"
-    if [ -f "$SUDOERS_DST" ]; then
-        if sudo -n true 2>/dev/null || { [ -t 0 ] && sudo -v; }; then
-            sudo rm -f "$SUDOERS_DST" "${FD_PSTORE_DUMP_BIN:-/usr/local/bin/fd-pstore-dump}"
-            echo "  [OK] Removed $SUDOERS_DST and the pstore helper"
+    # ---- Step 3: Remove sudoers + root helper ----
+    # /etc/sudoers.d can be mode 0750 (root-only) on some distributions, so a
+    # plain "[ -f ]" as the user cannot tell whether the drop-in exists. Always
+    # attempt the removal with the user's own (interactive) sudo instead.
+    echo "── Step 3/4: remove sudoers drop-in and root helper ──"
+    if sudo -n -v 2>/dev/null || { [ -t 0 ] && sudo -v; }; then
+        if sudo rm -f "$SUDOERS_DST" "/etc/sudoers.d/.freeze-diag.new" "$PSTORE_DST"; then
+            echo "  [OK] Removed $SUDOERS_DST and the pstore helper $PSTORE_DST"
         else
-            echo "  [WARN] sudo required but not available."
-            echo "         Run manually as root:"
-            echo "         rm -f $SUDOERS_DST"
+            echo "  [FAIL] Removal with sudo failed; remove them manually as root:"
+            echo "         rm -f $SUDOERS_DST $(printf '%q' "$PSTORE_DST")"
         fi
     else
-        echo "  [SKIP] sudoers file not installed"
+        echo "  [WARN] sudo required but not available."
+        echo "         Run manually as root:"
+        echo "         rm -f $SUDOERS_DST $(printf '%q' "$PSTORE_DST")"
     fi
     echo ""
 
@@ -231,8 +272,17 @@ if [ "${1:-}" = "--uninstall" ]; then
     echo "── Step 4/4: log files ──"
     if [ "$PURGE_LOGS" = true ]; then
         echo "  Removing logs, sessions, archives, and reports ..."
-        rm -rf "$FD_LOGS" "$FD_ARCHIVE" "$FD_REPORTS" 2>/dev/null || true
-        mkdir -p "$FD_LOGS/sessions" "$FD_ARCHIVE" "$FD_REPORTS"
+        # Delete only the tool's own data directories: each must sit strictly
+        # inside FD_ROOT and must not be FD_ROOT, $HOME or / themselves.
+        for d in "$FD_LOGS" "$FD_ARCHIVE" "$FD_REPORTS"; do
+            case "$d" in
+                ""|"/"|"$HOME"|"$HOME/"|"$FD_ROOT"|"$FD_ROOT/")
+                    echo "  [SKIP] Refusing to delete unsafe path: '$d'"; continue ;;
+                "$FD_ROOT"/*) rm -rf -- "$d" ;;
+                *) echo "  [SKIP] Not inside $FD_ROOT, left alone: $d" ;;
+            esac
+        done
+        rmdir "$FD_ROOT" 2>/dev/null || true
         echo "  [OK] Logs purged"
     else
         if [ -d "$FD_LOGS" ] && ls "$FD_LOGS"/*.log > /dev/null 2>&1; then
@@ -243,8 +293,9 @@ if [ "${1:-}" = "--uninstall" ]; then
         fi
     fi
 
-    # Clean PID files
-    rm -f "$FD_PID_DIR"/freeze-diag-*.pid "$FD_PID_DIR"/freeze-diag-restart-*.count 2>/dev/null || true
+    # Clean runtime files (pidfiles, restart counters, session id, lock files)
+    rm -f "$FD_PID_DIR"/freeze-diag-*.pid "$FD_PID_DIR"/freeze-diag-restart-*.count \
+          "$FD_PID_DIR"/freeze-diag-session.id "$FD_PID_DIR"/freeze-diag-*.lock 2>/dev/null || true
     echo ""
     echo "══════════════════════════════════════════════════"
     echo "Uninstall complete."
@@ -253,7 +304,7 @@ if [ "${1:-}" = "--uninstall" ]; then
         echo "The install directory remains at:"
         echo "  $SCRIPT_DIR"
         echo "Remove it manually when ready:"
-        echo "  rm -rf $SCRIPT_DIR"
+        echo "  rm -rf $(printf '%q' "$SCRIPT_DIR")"
     fi
     echo "══════════════════════════════════════════════════"
     echo ""
@@ -280,11 +331,27 @@ if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
     exit 0
 fi
 
+# ---- Runtime directory: private to this user, never someone else's ----
+# (A shared sticky directory such as /tmp is accepted as-is.)
 source "$FD_LIB/lib_common.sh"
+# The lib's ensure_runtime_dir (0700, refuses symlinks/foreign owners) is used
+# when present; the inline fallback keeps this script working with an older lib.
+if declare -F ensure_runtime_dir > /dev/null; then
+    ensure_runtime_dir "$FD_PID_DIR" || {
+        echo "diag-start: cannot use FD_PID_DIR $FD_PID_DIR (owned by another user?); refusing to start" >&2
+        exit 1
+    }
+elif [ ! -d "$FD_PID_DIR" ]; then
+    mkdir -p -m 0700 "$FD_PID_DIR"
+elif [ ! -O "$FD_PID_DIR" ] && [ ! -k "$FD_PID_DIR" ]; then
+    echo "diag-start: FD_PID_DIR $FD_PID_DIR is owned by another user; refusing to start" >&2
+    exit 1
+fi
 
 # ---- Unique session identifier (preserved across SIGKILL detection) ----
 SESSION_ID=$(generate_session_id)
 export SESSION_ID
+CURRENT_BOOT=$(current_boot_id)
 
 mkdir -p "$FD_LOGS/sessions" "$FD_ARCHIVE" "$FD_REPORTS"
 
@@ -296,43 +363,107 @@ write_pidfile "$MAIN_PIDFILE"
 # Persist SESSION_ID so diag-stop.sh can read it
 echo "$SESSION_ID" > "$FD_PID_DIR/freeze-diag-session.id" 2>/dev/null || true
 
-trap_cleanup() {
-    echo "[$(date --iso-8601=seconds)] diag-start: shutting down" >> "$FD_LOGS/diag_events.log"
-    # Stop all child collectors
-    for pidf in "$FD_PID_DIR"/freeze-diag-*.pid; do
-        [ -f "$pidf" ] || continue
-        [ "$pidf" = "$MAIN_PIDFILE" ] && continue
-        pid=$(cat "$pidf" 2>/dev/null) || continue
-        kill "$pid" 2>/dev/null || true
-        rm -f "$pidf"
-    done
-    # Mark this session as stopped so crash detection doesn't false-fire
-    local sf
-    sf=$(find_session_file "${SESSION_ID:-$CURRENT_BOOT}" 2>/dev/null) || sf="$FD_LOGS/sessions/${CURRENT_BOOT}.session"
-    if [ -f "$sf" ]; then
-        local started
-        started=$(grep '"started_at"' "$sf" 2>/dev/null | sed 's/.*"started_at": *"\([^"]*\)".*/\1/' || echo "unknown")
-        local bid
-        bid=$(grep '"boot_id"' "$sf" 2>/dev/null | sed 's/.*"boot_id": *"\([^"]*\)".*/\1/' || echo "$CURRENT_BOOT")
-        local sid
-        sid=$(grep '"session_id"' "$sf" 2>/dev/null | sed 's/.*"session_id": *"\([^"]*\)".*/\1/' || echo "${SESSION_ID:-}")
-        cat > "$sf" <<SESSIONEOF
+# ---- Process helpers ----
+# True when the pid exists and is not a zombie (kill -0 succeeds on zombies).
+proc_alive() {
+    local pid="${1:-}" st
+    [ -n "$pid" ] && [ -r "/proc/$pid/stat" ] || return 1
+    { st=$(<"/proc/$pid/stat"); } 2>/dev/null || return 1
+    st="${st##*) }"
+    [ "${st:0:1}" != "Z" ]
+}
+
+# Send a signal to a collector and everything it started (sudo dmesg -w,
+# journalctl -f, sleeps). Collectors are launched with setsid, so their pid is
+# also their process group id. Falls back to the direct children otherwise.
+signal_collector_tree() {
+    local sig="$1" pid="$2" st pgrp
+    [ -n "$pid" ] || return 0
+    if [ -r "/proc/$pid/stat" ] && { st=$(<"/proc/$pid/stat"); } 2>/dev/null; then
+        st="${st##*) }"
+        set -- $st
+        pgrp="${3:-}"
+        if [ "$pgrp" != "$pid" ]; then
+            pkill -"$sig" -P "$pid" 2>/dev/null || true
+            kill -"$sig" "$pid" 2>/dev/null || true
+            return 0
+        fi
+    fi
+    kill -"$sig" -- "-$pid" 2>/dev/null || true
+    kill -"$sig" "$pid" 2>/dev/null || true
+}
+
+declare -A CPID=()          # collector name -> pid launched by this supervisor
+declare -A CSCRIPT=()       # collector name -> script path
+declare -A RESTARTS=()      # collector name -> restarts so far (this session)
+declare -A GAVE_UP=()       # collector name -> 1 once the restart limit is hit
+MAX_RESTARTS="${FD_MAX_RESTARTS:-5}"
+
+json_field() {
+    grep -o "\"$2\": *\"[^\"]*\"" "$1" 2>/dev/null | head -1 | cut -d'"' -f4 || true
+}
+
+# Atomically (tmp + rename) mark our own session marker as stopped. A marker
+# that is not "running" (e.g. already "crashed") is left alone.
+mark_own_session_stopped() {
+    local sf started bid
+    sf=$(find_session_file "$SESSION_ID" 2>/dev/null) || return 0
+    [ -f "$sf" ] || return 0
+    [ "$(json_field "$sf" status)" = "running" ] || return 0
+    started=$(json_field "$sf" started_at)
+    bid=$(json_field "$sf" boot_id)
+    cat > "$sf.tmp.$$" <<SESSIONEOF
 {
-  "boot_id": "$bid",
-  "session_id": "$sid",
-  "started_at": "$started",
+  "boot_id": "${bid:-$CURRENT_BOOT}",
+  "session_id": "$SESSION_ID",
+  "started_at": "${started:-unknown}",
   "status": "stopped",
   "stopped_at": "$(date --iso-8601=seconds)"
 }
 SESSIONEOF
-    fi
-    rm -f "$MAIN_PIDFILE"
-    exit 0
+    mv -f "$sf.tmp.$$" "$sf"
 }
-trap trap_cleanup EXIT TERM INT
+
+stop_all_collectors() {
+    local name pid i alive
+    for name in "${!CPID[@]}"; do signal_collector_tree TERM "${CPID[$name]}"; done
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+        alive=0
+        for name in "${!CPID[@]}"; do
+            proc_alive "${CPID[$name]}" && alive=1
+        done
+        [ "$alive" -eq 0 ] && break
+        sleep 0.2
+    done
+    for name in "${!CPID[@]}"; do
+        pid="${CPID[$name]}"
+        signal_collector_tree KILL "$pid"
+        wait "$pid" 2>/dev/null || true
+        rm -f "$FD_PID_DIR/freeze-diag-$name.pid"
+    done
+}
+
+SHUTTING_DOWN=0
+SUPERVISOR_PID=$$
+trap_cleanup() {
+    local rc=$?
+    # Subshells ($(...), <(...), ( ... ) &) inherit this EXIT trap: only the supervisor itself cleans up.
+    [ "$BASHPID" = "$SUPERVISOR_PID" ] || return 0
+    [ "$SHUTTING_DOWN" -eq 0 ] || return 0
+    SHUTTING_DOWN=1
+    trap - EXIT TERM INT
+    echo "[$(date --iso-8601=seconds)] diag-start: shutting down (exit=$rc)" >> "$FD_LOGS/diag_events.log"
+    stop_all_collectors
+    # Mark this session as stopped so crash detection doesn't false-fire
+    mark_own_session_stopped || true
+    rm -f "$MAIN_PIDFILE"
+    exit "$rc"
+}
+trap trap_cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
 
 # ---- Session housekeeping ----
-CURRENT_BOOT=$(current_boot_id)
 echo "[$(ts_iso)] diag-start: boot=$CURRENT_BOOT session=$SESSION_ID pid=$$" >> "$FD_LOGS/diag_events.log"
 
 # Write unique session marker (never overwrites previous crash data)
@@ -371,19 +502,51 @@ write_context_snapshot() {
         echo "--- MODULES ---"
         lsmod 2>/dev/null | head -40
         echo "=== END CONTEXT ==="
-    } > "$ctx" 2>/dev/null
+    } > "$ctx" 2>/dev/null || true
     sync_file "$ctx"
 }
 write_context_snapshot
 
-# Check for crashed previous session (handles same-boot and cross-boot)
-CRASHED_SESSION=$(check_crashed_sessions)
-if [ -n "$CRASHED_SESSION" ]; then
-    echo "[$(ts_iso)] diag-start: CRASHED session detected: $CRASHED_SESSION" >> "$FD_LOGS/diag_events.log"
+# ---- Crash detection ----
+# A "running" marker belongs to a crashed session unless its supervisor is
+# provably still alive: same boot AND the pid is a live diag-start process.
+# A pid that merely exists (recycled by an unrelated process, or reused after a
+# reboot) does not count.
+detect_crashed_sessions() {
+    local f sid status pid bid cmd
+    for f in "$FD_LOGS/sessions/"*.session; do
+        [ -f "$f" ] || continue
+        [ -L "$f" ] && continue
+        sid=$(basename "$f" .session)
+        [ "$sid" = "$SESSION_ID" ] && continue
+        status=$(json_field "$f" status)
+        [ "$status" = "running" ] || continue
+        bid=$(json_field "$f" boot_id)
+        pid=$(grep -o '"pid": *[0-9]*' "$f" 2>/dev/null | head -1 | cut -d: -f2 | tr -d ' ' || true)
+        if [ -n "$bid" ] && [ "$bid" = "$CURRENT_BOOT" ] && [ -n "$pid" ] && proc_alive "$pid"; then
+            cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)
+            [[ "$cmd" == *diag-start* ]] && continue
+        fi
+        echo "$sid"
+    done
+}
+
+# Check for crashed previous sessions (same-boot and cross-boot), oldest first
+mapfile -t CRASHED_SESSIONS < <(detect_crashed_sessions | sort)
+if [ "${#CRASHED_SESSIONS[@]}" -gt 0 ]; then
+    for cs in "${CRASHED_SESSIONS[@]}"; do
+        echo "[$(ts_iso)] diag-start: CRASHED session detected: $cs" >> "$FD_LOGS/diag_events.log"
+        # Mark crashed right away (before the slow background report) so a quick
+        # restart cannot detect and report the same crash a second time.
+        mark_session_crashed "$cs" || true
+    done
     # Run diag-report.sh in background (don't block startup)
     (
-        bash "$SCRIPT_DIR/diag-report.sh" --session "$CRASHED_SESSION" 2>&1 >> "$FD_LOGS/diag_events.log"
-    ) &
+        trap - EXIT TERM INT     # the subshell must not run the supervisor's cleanup
+        for cs in "${CRASHED_SESSIONS[@]}"; do
+            bash "$SCRIPT_DIR/diag-report.sh" --session "$cs" >> "$FD_LOGS/diag_events.log" 2>&1 || true
+        done
+    ) 200>&- &
 fi
 
 # ---- Launch collectors ----
@@ -397,27 +560,45 @@ COLLECTORS=(
     "dmesg:$FD_LIB/collector_dmesg.sh"
 )
 
-COLLECTOR_PIDS=()
+# Each collector runs in its own session/process group (setsid) with the main
+# lock fd closed, so the whole group (including sudo dmesg -w / journalctl -f)
+# can be signalled together and nothing outlives the supervisor holding locks.
+launch_collector() {
+    local name="$1" script="$2"
+    if command -v setsid > /dev/null 2>&1; then
+        setsid bash "$script" 200>&- &
+    else
+        bash "$script" 200>&- &
+    fi
+    CPID[$name]=$!
+}
+
 for entry in "${COLLECTORS[@]}"; do
     name="${entry%%:*}"
     script="${entry##*:}"
     if [ -x "$script" ] || [ -f "$script" ]; then
-        bash "$script" &
-        cpid=$!
-        COLLECTOR_PIDS+=("$cpid")
-        echo "[$(ts_iso)] diag-start: launched $name (pid=$cpid)" >> "$FD_LOGS/diag_events.log"
+        CSCRIPT[$name]="$script"
+        launch_collector "$name" "$script"
+        echo "[$(ts_iso)] diag-start: launched $name (pid=${CPID[$name]})" >> "$FD_LOGS/diag_events.log"
     else
         echo "[$(ts_iso)] diag-start: SKIP $name - script not found: $script" >> "$FD_LOGS/diag_events.log"
     fi
 done
 
-echo "[$(ts_iso)] diag-start: all collectors launched (${#COLLECTOR_PIDS[@]} total)" >> "$FD_LOGS/diag_events.log"
+echo "[$(ts_iso)] diag-start: all collectors launched (${#CPID[@]} total)" >> "$FD_LOGS/diag_events.log"
 
 # ---- Monitor children, restart if they die ----
-# Per-collector restart counters, stored as /tmp/freeze-diag-restart-<name>.count
-
+# Children are tracked by the pids this supervisor launched (their own
+# pidfiles are removed by their EXIT traps, so they say nothing about death).
+SUPERVISE_INTERVAL="${FD_SUPERVISE_INTERVAL:-10}"
 while true; do
-    sleep 10
+    # Wake on the interval, or as soon as any child exits; a trapped TERM/INT
+    # interrupts "wait" immediately instead of waiting out a foreground sleep.
+    sleep "$SUPERVISE_INTERVAL" &
+    sleeper=$!
+    wait -n 2>/dev/null || true
+    kill "$sleeper" 2>/dev/null || true
+    wait "$sleeper" 2>/dev/null || true
 
     # Check if we should still be running
     if [ ! -f "$MAIN_PIDFILE" ]; then
@@ -425,28 +606,24 @@ while true; do
         break
     fi
 
-    # Check each collector
-    for entry in "${COLLECTORS[@]}"; do
-        name="${entry%%:*}"
-        script="${entry##*:}"
-        pidf="$FD_PID_DIR/freeze-diag-$name.pid"
+    for name in "${!CPID[@]}"; do
+        [ -z "${GAVE_UP[$name]:-}" ] || continue
+        cpid="${CPID[$name]}"
+        proc_alive "$cpid" && continue
 
-        if [ -f "$pidf" ]; then
-            cpid=$(cat "$pidf" 2>/dev/null || echo "")
-            if [ -n "$cpid" ] && ! kill -0 "$cpid" 2>/dev/null; then
-                # Collector died — per-collector restart counter
-                restart_file="$FD_PID_DIR/freeze-diag-restart-$name.count"
-                RC=$(cat "$restart_file" 2>/dev/null || echo 0)
-                RC=$((RC + 1))
-                echo "[$(ts_iso)] diag-start: $name died (pid=$cpid), restart #$RC" >> "$FD_LOGS/diag_events.log"
-                if [ "$RC" -le 5 ]; then
-                    echo "$RC" > "$restart_file"
-                    rm -f "$pidf"
-                    bash "$script" &
-                else
-                    echo "[$(ts_iso)] diag-start: $name exceeded restart limit ($RC), stopping" >> "$FD_LOGS/diag_events.log"
-                fi
-            fi
+        wait "$cpid" 2>/dev/null || true         # reap the zombie
+        signal_collector_tree KILL "$cpid"       # leftover sudo/dmesg/journalctl holding locks
+        RC=$(( ${RESTARTS[$name]:-0} + 1 ))
+        RESTARTS[$name]=$RC
+        echo "[$(ts_iso)] diag-start: $name died (pid=$cpid), restart #$RC" >> "$FD_LOGS/diag_events.log"
+        if [ "$RC" -le "$MAX_RESTARTS" ]; then
+            rm -f "$FD_PID_DIR/freeze-diag-$name.pid"
+            sleep "${FD_RESTART_DELAY:-1}"
+            launch_collector "$name" "${CSCRIPT[$name]}"
+            echo "[$(ts_iso)] diag-start: restarted $name (pid=${CPID[$name]})" >> "$FD_LOGS/diag_events.log"
+        else
+            GAVE_UP[$name]=1
+            echo "[$(ts_iso)] diag-start: $name exceeded restart limit ($RC), giving up" >> "$FD_LOGS/diag_events.log"
         fi
     done
 done
