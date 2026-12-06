@@ -18,6 +18,24 @@ if [ "${1:-}" = "--install" ]; then
     echo "╚══════════════════════════════════════════════════╝"
     echo ""
 
+    # Run as the normal user: the user systemd manager, $HOME and the sudoers
+    # entry all belong to this account. Privileged steps call sudo themselves.
+    if [ "$(id -u)" -eq 0 ]; then
+        echo "  [FAIL] Do not run --install with sudo or as root."
+        echo "         Run it as your normal user; it asks for sudo only where needed."
+        exit 1
+    fi
+    TARGET_USER="$(id -un)"
+    if ! [[ "$TARGET_USER" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
+        echo "  [FAIL] Unsupported user name for sudoers: $TARGET_USER"
+        exit 1
+    fi
+
+    # sudo works without a password prompt, or we have a terminal to ask on.
+    # Asked once; the answer is reused by every privileged step.
+    HAVE_SUDO=0
+    if sudo -n true 2>/dev/null || { [ -t 0 ] && sudo -v; }; then HAVE_SUDO=1; fi
+
     SYSTEMD_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
     SUDOERS_SRC="$SCRIPT_DIR/sudoers-freeze-diag"
     SUDOERS_DST="/etc/sudoers.d/freeze-diag"
@@ -26,27 +44,37 @@ if [ "${1:-}" = "--install" ]; then
 
     # ---- Step 1: Install sudoers ----
     echo "── Step 1/4: sudoers drop-in ──"
-    if [ -f "$SUDOERS_DST" ]; then
-        echo "  [SKIP] Already installed: $SUDOERS_DST"
-    else
-        if [ "$(id -u)" -eq 0 ] || sudo -n true 2>/dev/null; then
-            echo "  Installing $SUDOERS_DST ..."
-            if [ "$(id -u)" -eq 0 ]; then
-                cp "$SUDOERS_SRC" "$SUDOERS_DST"
-            else
-                sudo cp "$SUDOERS_SRC" "$SUDOERS_DST"
-            fi
-            sudo chmod 0440 "$SUDOERS_DST"
-            echo "  [OK] Installed. Allows passwordless: dmesg, journalctl, tee debug_mask"
+    if [ "$HAVE_SUDO" -eq 1 ]; then
+        SUDOERS_TMP="$(mktemp)"
+        trap 'rm -f "$SUDOERS_TMP"' EXIT
+        sed "s/<USERNAME>/$TARGET_USER/g" "$SUDOERS_SRC" > "$SUDOERS_TMP"
+        # The installed file is root-only (0440): compare as root. A copy with
+        # the unsubstituted placeholder differs, so it is replaced.
+        if sudo cmp -s "$SUDOERS_TMP" "$SUDOERS_DST" 2>/dev/null; then
+            echo "  [SKIP] Already installed: $SUDOERS_DST"
         else
-            echo "  [WARN] sudo required but not available."
-            echo "         Run manually as root:"
-            echo "         cp $SUDOERS_SRC $SUDOERS_DST"
-            echo "         chmod 0440 $SUDOERS_DST"
+            echo "  Installing $SUDOERS_DST for user $TARGET_USER ..."
+            # Stage under a dotted name (sudo ignores it), validate the root-owned
+            # copy, then rename into place: no window to swap the file after checking.
+            STAGE="/etc/sudoers.d/.freeze-diag.new"
+            if sudo install -m 0440 -o root -g root "$SUDOERS_TMP" "$STAGE" \
+                && sudo visudo -cf "$STAGE" > /dev/null; then
+                sudo mv -f "$STAGE" "$SUDOERS_DST"
+                echo "  [OK] Installed. Allows passwordless: dmesg, journalctl, tee debug_mask"
+            else
+                sudo rm -f "$STAGE"
+                echo "  [FAIL] sudoers install or validation failed; nothing changed."
+            fi
         fi
+    else
+        echo "  [WARN] sudo required but not available."
+        echo "         Re-run this installer from a terminal, or as root:"
+        echo "         t=\$(mktemp) && sed 's/<USERNAME>/$TARGET_USER/' $SUDOERS_SRC > \"\$t\" \\"
+        echo "           && visudo -cf \"\$t\" && install -m 0440 \"\$t\" $SUDOERS_DST"
     fi
 
-    # Verify sudoers works
+    # Verify sudoers works (drop cached credentials so this tests the drop-in)
+    sudo -k 2>/dev/null || true
     if sudo -n dmesg > /dev/null 2>&1; then
         echo "  [OK] sudo dmesg works — kernel log capture enabled"
     else
@@ -60,10 +88,8 @@ if [ "${1:-}" = "--install" ]; then
     if [ -f "$PSTORE_SRC" ]; then
         if cmp -s "$PSTORE_SRC" "$PSTORE_DST" 2>/dev/null; then
             echo "  [SKIP] pstore helper up-to-date: $PSTORE_DST"
-        elif sudo -n true 2>/dev/null || [ "$(id -u)" -eq 0 ]; then
-            sudo cp "$PSTORE_SRC" "$PSTORE_DST"
-            sudo chown root:root "$PSTORE_DST"
-            sudo chmod 0755 "$PSTORE_DST"
+        elif [ "$HAVE_SUDO" -eq 1 ]; then
+            sudo install -m 0755 -o root -g root "$PSTORE_SRC" "$PSTORE_DST"
             echo "  [OK] Installed $PSTORE_DST (panic records become harvestable)"
         else
             echo "  [WARN] Could not install $PSTORE_DST (needs sudo). Run manually:"
@@ -75,6 +101,11 @@ if [ "${1:-}" = "--install" ]; then
     # ---- Step 2: Install systemd user service ----
     echo "── Step 2/4: systemd user service ──"
     mkdir -p "$SYSTEMD_DIR"
+
+    # Point the unit at the directory this script runs from
+    SERVICE_TMP="$(mktemp)"
+    sed "s|%h/.local/share/freeze-diag|$SCRIPT_DIR|g" "$SERVICE_SRC" > "$SERVICE_TMP"
+    SERVICE_SRC="$SERVICE_TMP"
 
     if [ -f "$SERVICE_DST" ]; then
         if cmp -s "$SERVICE_SRC" "$SERVICE_DST" 2>/dev/null; then
@@ -89,6 +120,7 @@ if [ "${1:-}" = "--install" ]; then
         cp "$SERVICE_SRC" "$SERVICE_DST"
         echo "  [OK] Installed"
     fi
+    rm -f "$SERVICE_TMP"
     echo ""
 
     # ---- Step 3: Reload and enable ----
@@ -136,6 +168,11 @@ if [ "${1:-}" = "--uninstall" ]; then
     PURGE_LOGS=false
     [ "${2:-}" = "--purge" ] && PURGE_LOGS=true
 
+    if [ "$(id -u)" -eq 0 ]; then
+        echo "[FAIL] Do not run --uninstall with sudo or as root; run it as your normal user."
+        exit 1
+    fi
+
     echo ""
     echo "╔══════════════════════════════════════════════════╗"
     echo "║       FREEZE DIAGNOSIS — UNINSTALLER           ║"
@@ -177,13 +214,9 @@ if [ "${1:-}" = "--uninstall" ]; then
     # ---- Step 3: Remove sudoers ----
     echo "── Step 3/4: remove sudoers drop-in ──"
     if [ -f "$SUDOERS_DST" ]; then
-        if [ "$(id -u)" -eq 0 ] || sudo -n true 2>/dev/null; then
-            if [ "$(id -u)" -eq 0 ]; then
-                rm -f "$SUDOERS_DST"
-            else
-                sudo rm -f "$SUDOERS_DST"
-            fi
-            echo "  [OK] Removed $SUDOERS_DST"
+        if sudo -n true 2>/dev/null || { [ -t 0 ] && sudo -v; }; then
+            sudo rm -f "$SUDOERS_DST" "${FD_PSTORE_DUMP_BIN:-/usr/local/bin/fd-pstore-dump}"
+            echo "  [OK] Removed $SUDOERS_DST and the pstore helper"
         else
             echo "  [WARN] sudo required but not available."
             echo "         Run manually as root:"

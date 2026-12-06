@@ -28,10 +28,22 @@ test_help_short() {
 
 # ── test: --install / --uninstall flag detection ─────────────────
 
+# Run diag-start.sh with sudo/systemctl/visudo mocked and HOME sandboxed, so the
+# tests never touch the real system or the user's systemd units.
+run_sandboxed() {
+    local bin="$TEST_DIR/mockbin"; mkdir -p "$bin"
+    local c
+    for c in sudo systemctl visudo; do
+        printf '#!/bin/bash\nexit 1\n' > "$bin/$c"; chmod +x "$bin/$c"
+    done
+    PATH="$bin:$PATH" HOME="$TEST_DIR" XDG_CONFIG_HOME="$TEST_DIR/.config" \
+        bash "$PROJECT_ROOT/diag-start.sh" "$@" 2>&1 </dev/null || true
+}
+
 test_install_shows_banner() {
     test_start "diag-start.sh --install shows installer banner"
     local output
-    output=$(bash "$PROJECT_ROOT/diag-start.sh" --install 2>&1 || true)
+    output=$(run_sandboxed --install)
     assert_contains "$output" "FREEZE DIAGNOSIS" "should show installer header" || { test_end; return 1; }
     assert_contains "$output" "INSTALLER" "should show installer" || { test_end; return 1; }
     assert_contains "$output" "sudoers" "should mention sudoers" || { test_end; return 1; }
@@ -41,7 +53,7 @@ test_install_shows_banner() {
 test_uninstall_shows_banner() {
     test_start "diag-start.sh --uninstall shows uninstaller banner"
     local output
-    output=$(bash "$PROJECT_ROOT/diag-start.sh" --uninstall 2>&1 || true)
+    output=$(run_sandboxed --uninstall)
     assert_contains "$output" "FREEZE DIAGNOSIS" "should show uninstaller header" || { test_end; return 1; }
     assert_contains "$output" "UNINSTALLER" "should show uninstaller" || { test_end; return 1; }
     test_end
@@ -50,7 +62,7 @@ test_uninstall_shows_banner() {
 test_uninstall_purge_flag() {
     test_start "diag-start.sh --uninstall --purge mentions logs"
     local output
-    output=$(bash "$PROJECT_ROOT/diag-start.sh" --uninstall --purge 2>&1 || true)
+    output=$(run_sandboxed --uninstall --purge)
     assert_contains "$output" "purge" "should mention purge"
     test_end
 }
