@@ -2,24 +2,30 @@
 # diag-analyze.sh — post-freeze / live analysis
 # Usage: diag-analyze.sh [OPTIONS]
 #   --session <id>  Analyze specific session (unique per login, no overwrite)
-#   --boot <id>     Analyze by boot ID (legacy, may match latest session only)
-#   --current       Analyze currently running session
-#   --quick         Non-interactive 1-page summary
-#   --gpu-only      GPU findings only
-#   --memory-only   Memory findings only
+#   --boot <id>     Analyze the newest session recorded for a boot ID
+#   --current       Analyze currently running session (windows end "now")
+#   --quick         Non-interactive 1-page summary (no raw excerpts)
+#   --gpu-only      Kernel + GPU (+ thermal) findings only
+#   --memory-only   Kernel + OOM + memory findings only
 #   --output <file> Write report to file
 #   --interactive   Force interactive mode
 #   (no args)       Interactive menu
 #
-# New in v2:
-#  - journalctl -k fallback for GPU events (persists across GPU recovery)
-#  - GPU power anomaly detection (power/busy ratio >4W per % = hang sig)
-#  - Process trigger analysis (new processes, Xorg RSS jump, per-proc growth)
-#  - Same-boot crash correlation (multiple recoveries in same boot)
+# Notes:
+#  - Every evidence window is anchored to the freeze time of the analysed
+#    session (the last heartbeat it wrote), never to "now", so a crash can be
+#    analysed days later. Only --current uses "now".
+#  - Privileged journal reads use the exact sudo commands pinned in the
+#    sudoers template; time filtering happens here, in bash.
+#  - GPU power anomaly detection, process trigger analysis and same-boot crash
+#    correlation are kept from v2.
 
-set -euo pipefail
+# Strict mode only when executed; sourcing (tests) must not alter the caller.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    set -euo pipefail
+fi
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/diag.conf"
 source "$FD_LIB/lib_common.sh"
 
@@ -31,145 +37,331 @@ GPU_ONLY=false
 MEMORY_ONLY=false
 OUTPUT_FILE=""
 INTERACTIVE_MODE=false
+HAD_ARGS=false
+CURRENT_BOOT="${CURRENT_BOOT:-}"
 crashed=""
 session_file=""
+FREEZE_TS=0
 
-# Track if any args were given (before they're consumed by shift)
-HAD_ARGS=false
-[ $# -gt 0 ] && HAD_ARGS=true
+# Evidence window (seconds) for dmesg/journal lines before the freeze, and
+# slack after it (lines logged while the machine was dying).
+EVIDENCE_WINDOW="${FD_EVIDENCE_WINDOW:-7200}"
+EVIDENCE_SLACK=30
 
-# ---- Parse arguments ----
-while [ $# -gt 0 ]; do
-    case "$1" in
-        --session) ANALYZE_SESSION="$2"; shift 2 ;;
-        --boot) ANALYZE_BOOT="$2"; shift 2 ;;
-        --current) ANALYZE_CURRENT=true; shift ;;
-        --quick) QUICK_MODE=true; INTERACTIVE_MODE=false; shift ;;
-        --gpu-only) GPU_ONLY=true; shift ;;
-        --memory-only) MEMORY_ONLY=true; shift ;;
-        --output) OUTPUT_FILE="$2"; shift 2 ;;
-        --interactive) INTERACTIVE_MODE=true; shift ;;
-        *) echo "Unknown option: $1"; exit 1 ;;
-    esac
-done
+usage() {
+    sed -n '2,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
+}
 
-CURRENT_BOOT=$(current_boot_id)
+# ---- Argument parsing ----
+need_value() {
+    # need_value <option> [value...]
+    if [ $# -lt 2 ] || [[ "$2" == --* ]]; then
+        echo "Option $1 requires a value" >&2
+        usage
+        exit 1
+    fi
+}
 
-# ---- Helpers ----
-find_freeze_time() {
-    local session_id="${1:-}"
-    local pattern="$FD_LOGS/heartbeat_*_*.log"
-    local last_ts=0
+parse_args() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --session) need_value "$@"; ANALYZE_SESSION="$2"; shift 2 ;;
+            --boot) need_value "$@"; ANALYZE_BOOT="$2"; shift 2 ;;
+            --current) ANALYZE_CURRENT=true; shift ;;
+            --quick) QUICK_MODE=true; INTERACTIVE_MODE=false; shift ;;
+            --gpu-only) GPU_ONLY=true; shift ;;
+            --memory-only) MEMORY_ONLY=true; shift ;;
+            --output) need_value "$@"; OUTPUT_FILE="$2"; shift 2 ;;
+            --interactive) INTERACTIVE_MODE=true; shift ;;
+            -h|--help) usage; exit 0 ;;
+            *) echo "Unknown option: $1" >&2; exit 1 ;;
+        esac
+    done
+}
 
-    # If analyzing a specific crashed session, find the last heartbeat
-    # within its time window (between session start and crash detection)
-    if [ -n "$session_id" ] && [[ "$session_id" =~ _([0-9]+)$ ]]; then
-        local session_start="${BASH_REMATCH[1]}"
-        local cutoff=$((session_start + 600))  # default: 10 min after start
+# ---- Small helpers ----
 
-        # Try to get precise cutoff from session marker's detected_at
-        local sf
-        sf=$(find_session_file "$session_id" 2>/dev/null) || sf=""
-        if [ -n "$sf" ] && [ -f "$sf" ]; then
-            local detected
-            detected=$(grep -o '"detected_at": *"[^"]*"' "$sf" 2>/dev/null | head -1 | cut -d'"' -f4)
-            if [ -n "$detected" ]; then
-                local detected_epoch
-                detected_epoch=$(date -d "$detected" +%s 2>/dev/null || echo 0)
-                if [ "$detected_epoch" -gt 0 ]; then
-                    cutoff=$detected_epoch
-                fi
-            fi
-        fi
+# Leading integer of a possibly fractional epoch ("1700000000.25" -> 1700000000)
+epoch_int() {
+    local v="${1:-}"
+    v="${v%%.*}"
+    [[ "$v" =~ ^[0-9]+$ ]] && echo "$v"
+    return 0
+}
 
-        # Bound the candidate set with find (mtime within the session
-        # window) — globbing all heartbeat segments doesn't scale to
-        # 90-day retention.
-        local candidates
-        candidates=$(find "$FD_LOGS" -maxdepth 1 -name 'heartbeat_*.log' \
-            -newermt "@$((session_start - 700))" \
-            ! -newermt "@$((cutoff + 120))" 2>/dev/null)
-        local f
-        for f in $candidates; do
-            [ -f "$f" ] || continue
-            local prev_ts=0
-            local gap_hit=false
-            while IFS= read -r line; do
-                [[ "$line" =~ ^([0-9]+) ]] || continue
-                local ts=${BASH_REMATCH[1]}
-                [ "$ts" -lt "$session_start" ] 2>/dev/null && { prev_ts=$ts; continue; }
-                [ "$ts" -gt "$cutoff" ] 2>/dev/null && break
-                # Detect gap >3s = crash boundary, use pre-gap timestamp
-                if [ "$prev_ts" -gt 0 ] && [ $((ts - prev_ts)) -gt 3 ] 2>/dev/null; then
-                    [ "$prev_ts" -gt "$last_ts" ] && last_ts=$prev_ts
-                    gap_hit=true
-                fi
-                prev_ts=$ts
-            done < "$f"
-            # If no gap found in this file, use last timestamp in range
-            if [ "$gap_hit" = false ] && [ "$prev_ts" -gt "$last_ts" ] 2>/dev/null; then
-                last_ts=$prev_ts
-            fi
+# "12.34" -> 1234 (hundredths). Fails (rc 1) on non-numeric input.
+to_centi() {
+    local v="${1:-}" i f
+    i="${v%%.*}"
+    if [[ "$v" == *.* ]]; then f="${v#*.}"; else f="0"; fi
+    f="${f}00"; f="${f:0:2}"
+    [[ "$i" =~ ^[0-9]+$ && "$f" =~ ^[0-9]+$ ]] || return 1
+    echo $((10#$i * 100 + 10#$f))
+}
+
+# Directories that may hold segments for the analysed session: the live log
+# dir, then its crash bundle (bundles keep pre-crash segments after pruning).
+evidence_dirs() {
+    echo "$FD_LOGS"
+    if [ -n "${ANALYZE_SESSION:-}" ] && [ -n "${FD_ARCHIVE:-}" ]; then
+        local b
+        for b in "$FD_ARCHIVE/crash_${ANALYZE_SESSION}_"*/segments; do
+            [ -d "$b" ] && echo "$b"
         done
-        # If last_ts is within 30s of cutoff (detected_at), it's from the
-        # recovery session, not the crash — pre-crash logs were purged.
-        if [ "$last_ts" -gt 0 ] && [ $((cutoff - last_ts)) -lt 30 ] 2>/dev/null; then
-            last_ts=0
-        fi
-        echo "$last_ts"
-        return
     fi
-
-    # Default: latest heartbeat (for current/live analysis). Segment
-    # names embed sortable timestamps — only the newest file matters.
-    local newest
-    newest=$(ls -1 "$FD_LOGS"/heartbeat_*.log 2>/dev/null | sort | tail -1)
-    if [ -n "$newest" ]; then
-        local tail_line
-        tail_line=$(tail -1 "$newest" 2>/dev/null)
-        [[ "$tail_line" =~ ^([0-9]+) ]] && last_ts=${BASH_REMATCH[1]}
-    fi
-    echo "$last_ts"
+    return 0
 }
 
-# grep over recent segments only — with 90-day retention the logs dir
-# holds tens of thousands of files; a full scan per category is unusable.
-# Window: 48h by default, wide enough for any "crashed yesterday" case
-# (older crashes have their evidence frozen in archive/ crash bundles).
-grep_logs() {
-    local pattern="$1" maxage_min="${2:-2880}"
-    find "$FD_LOGS" -maxdepth 1 -name '*_????????_??????.log' \
-        -mmin "-${maxage_min}" -print0 2>/dev/null | \
-        xargs -0 -r grep -ahiE "$pattern" 2>/dev/null || true
+# Segment files of <stream> that can hold data in [freeze-window, freeze]:
+# modified no earlier than the window start. Oldest first, capped at <max>
+# (post-freeze segments are never read, only the earliest candidates are).
+segment_files() {
+    local stream="$1" freeze_ts="${2:-}" window="${3:-300}" max="${4:-6}" d
+    [ -n "$freeze_ts" ] || freeze_ts=$(ts_epoch)
+    local lower=$((freeze_ts - window - 60))
+    local dirs=()
+    mapfile -t dirs < <(evidence_dirs)
+    for d in "${dirs[@]}"; do
+        [ -d "$d" ] || continue
+        find "$d" -maxdepth 1 -name "${stream}_????????_??????.log" \
+            -newermt "@$lower" -printf '%T@ %p\n' 2>/dev/null || true
+    done | sort -n | awk '{
+        p = $0; sub(/^[^ ]+ /, "", p)
+        n = p; sub(/.*\//, "", n)
+        if (!(n in seen)) { seen[n] = 1; print p }
+    }' | head -n "$max"
 }
 
-grep_dmesg() {
-    local pattern="$1"
-    grep_logs "^D: .*($pattern)"
-}
-
-# Recent segment files of one stream (newest first). Bash line-by-line
-# parsers must only ever walk these, never the full 90-day set.
+# Kept name: segments of one stream relevant to a freeze (oldest first).
 recent_stream_files() {
-    local stream="$1" maxage_min="${2:-1440}"
-    find "$FD_LOGS" -maxdepth 1 -name "${stream}_????????_??????.log" \
-        -mmin "-${maxage_min}" -printf '%T@ %p\n' 2>/dev/null | \
-        sort -rn | head -20 | awk '{print $2}'
+    segment_files "$1" "${2:-}" "${3:-300}" "${4:-6}"
 }
 
-# ---- Journalctl helper (persists across same-boot recovery) ----
-journalctl_k() {
-    local pattern="$1" since="${2:-5 minutes ago}"
-    if command -v sudo &>/dev/null && sudo -n true 2>/dev/null; then
-        sudo journalctl -k --no-pager -o short-iso --since "$since" -b 0 2>/dev/null | grep -iE "$pattern" || true
+# Epoch of a captured dmesg/journal line, or nothing. Understands
+#   D: 2026-06-12T10:00:00,123456+02:00 ...   (dmesg --time-format iso)
+#   J: 2026-06-12T10:00:00+0200 host ...      (journalctl short-iso)
+#   Jun 12 10:00:00.123456 host kernel: ...   (short-precise; year from hint)
+line_epoch() {
+    local line="$1" hint="$2" tok e year mon day tm
+    line="${line#D: }"; line="${line#J: }"
+    tok="${line%% *}"
+    if [[ "$tok" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T ]]; then
+        tok="${tok/,/.}"
+        e=$(date -d "$tok" +%s 2>/dev/null) || return 0
+        echo "$e"
+    elif [[ "$line" =~ ^([A-Z][a-z]{2})\ +([0-9]{1,2})\ ([0-9]{2}:[0-9]{2}:[0-9]{2}) ]]; then
+        mon="${BASH_REMATCH[1]}"; day="${BASH_REMATCH[2]}"; tm="${BASH_REMATCH[3]}"
+        year=$(date -d "@$hint" +%Y 2>/dev/null) || return 0
+        e=$(date -d "$mon $day $tm $year" +%s 2>/dev/null) || return 0
+        # A date far after the freeze means the line is from the year before
+        if [ "$e" -gt $((hint + 86400)) ]; then
+            e=$(date -d "$mon $day $tm $((year - 1))" +%s 2>/dev/null) || return 0
+        fi
+        echo "$e"
     fi
+    return 0
 }
 
-# Convert freeze_ts (epoch) to a human-readable 'since' string for journalctl
+# stdin -> stdout: keep lines inside [freeze-window, freeze+slack].
+# Lines without a parseable timestamp are kept (they come from a segment that
+# was already selected by modification time).
+filter_lines_by_window() {
+    local freeze_ts="$1" window="$2" line e
+    while IFS= read -r line; do
+        e=$(line_epoch "$line" "$freeze_ts")
+        if [ -z "$e" ] || { [ "$e" -ge $((freeze_ts - window)) ] && [ "$e" -le $((freeze_ts + EVIDENCE_SLACK)) ]; }; then
+            printf '%s\n' "$line"
+        fi
+    done
+}
+
+# grep over the segments of one stream around the freeze (no time filtering of
+# individual lines — see grep_dmesg for that).
+#   grep_logs <pattern> [freeze_ts] [window] [ci|cs] [stream]
+grep_logs() {
+    local pattern="$1" freeze_ts="${2:-}" window="${3:-$EVIDENCE_WINDOW}"
+    local mode="${4:-ci}" stream="${5:-*}" f opts="-ahE"
+    [ "$mode" = cs ] || opts="-ahiE"
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        grep $opts -- "$pattern" "$f" 2>/dev/null || true
+    done < <(segment_files "$stream" "$freeze_ts" "$window" 24)
+    return 0
+}
+
+# Kernel (dmesg stream) lines matching <pattern> inside the evidence window.
+# Captured kernel command lines are excluded: they repeat parameter names
+# (nvme_core..., amdgpu.lockup_timeout...) that look like errors.
+#   grep_dmesg <pattern> [freeze_ts] [window] [ci|cs]
+grep_dmesg() {
+    local pattern="$1" freeze_ts="${2:-}" window="${3:-$EVIDENCE_WINDOW}" mode="${4:-ci}"
+    [ -n "$freeze_ts" ] || freeze_ts=$(ts_epoch)
+    grep_logs "^D: .*($pattern)" "$freeze_ts" "$window" "$mode" dmesg | \
+        { grep -av 'Command line:' || true; } | tail -n 400 | \
+        filter_lines_by_window "$freeze_ts" "$window"
+    return 0
+}
+
+# ---- Journal access (pinned sudo commands only) ----
+# Index of <boot_id> in `journalctl --list-boots` (0 = current, -1 = previous),
+# empty when unknown or sudo is unavailable.
+journal_boot_index() {
+    local want="${1//-/}" idx id rest
+    command -v sudo &>/dev/null || return 0
+    if [ -n "$want" ]; then
+        while read -r idx id rest; do
+            [[ "$idx" =~ ^-?[0-9]+$ ]] || continue
+            if [ "${id//-/}" = "$want" ]; then
+                echo "$idx"
+                return 0
+            fi
+        done < <(sudo -n /usr/bin/journalctl --list-boots --no-pager 2>/dev/null || true)
+    fi
+    if [ -n "$want" ] && [ "$want" = "${CURRENT_BOOT//-/}" ]; then
+        echo 0
+    fi
+    return 0
+}
+
+# Kernel messages of <boot_id> from the journal (raw lines). Only the current
+# and the previous boot are reachable with the pinned commands.
+journal_boot_lines() {
+    local boot="${1:-}" idx
+    idx=$(journal_boot_index "$boot")
+    case "$idx" in
+        0)  sudo -n /usr/bin/journalctl -k -b 0 -o short-iso --no-pager 2>/dev/null | { grep -a ' kernel: ' || true; } ;;
+        -1) sudo -n /usr/bin/journalctl -b -1 -o short-precise --no-pager 2>/dev/null | { grep -a ' kernel: ' || true; } ;;
+    esac
+    return 0
+}
+
+# Kernel journal lines of the analysed boot matching <pattern> in the window.
+#   journalctl_k <pattern> [freeze_ts] [window] [ci|cs]
+journalctl_k() {
+    local pattern="$1" freeze_ts="${2:-}" window="${3:-$EVIDENCE_WINDOW}" mode="${4:-ci}"
+    local opts="-aE"
+    [ -n "$freeze_ts" ] || freeze_ts=$(ts_epoch)
+    [ "$mode" = cs ] || opts="-aiE"
+    journal_boot_lines "${ANALYZE_BOOT:-$CURRENT_BOOT}" | \
+        { grep $opts -- "$pattern" || true; } | { grep -av 'Command line:' || true; } | \
+        tail -n 300 | filter_lines_by_window "$freeze_ts" "$window"
+    return 0
+}
+
+# Kept for callers: 'since' string for a window start (display only).
 journalctl_since_window() {
     local freeze_ts="$1" margin_sec="${2:-300}"
     local start_epoch=$((freeze_ts - margin_sec))
     date -d "@$start_epoch" '+%Y-%m-%d %H:%M' 2>/dev/null || echo "1 hour ago"
+}
+
+# ---- Session helpers ----
+session_field() {
+    # session_field <file> <key>
+    grep -o "\"$2\": *\"[^\"]*\"" "$1" 2>/dev/null | head -1 | cut -d'"' -f4 || true
+}
+
+# Smallest session start epoch strictly greater than <start> (0 if none).
+next_session_start() {
+    local start="$1" f n e best=0
+    for f in "$FD_LOGS/sessions/"*.session; do
+        [ -f "$f" ] || continue
+        [ -L "$f" ] && continue
+        n="${f##*/}"; n="${n%.session}"
+        [[ "$n" =~ _([0-9]+)$ ]] || continue
+        e="${BASH_REMATCH[1]}"
+        if [ "$e" -gt "$start" ] && { [ "$best" -eq 0 ] || [ "$e" -lt "$best" ]; }; then
+            best="$e"
+        fi
+    done
+    echo "$best"
+}
+
+# Newest crashed session (status crashed, or running with a dead PID).
+latest_crashed_session() {
+    local f fname st pid epoch best="" best_epoch=-1 dead
+    for f in "$FD_LOGS/sessions/"*.session; do
+        [ -f "$f" ] || continue
+        [ -L "$f" ] && continue
+        fname=$(basename "$f" .session)
+        st=$(session_field "$f" status)
+        dead=false
+        if [ "$st" = "crashed" ]; then
+            dead=true
+        elif [ "$st" = "running" ]; then
+            pid=$(grep -o '"pid": *[0-9]*' "$f" 2>/dev/null | head -1 | cut -d: -f2 | tr -d ' ' || true)
+            if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then dead=true; fi
+        fi
+        [ "$dead" = true ] || continue
+        epoch=0
+        if [[ "$fname" =~ _([0-9]+)$ ]]; then epoch="${BASH_REMATCH[1]}"; fi
+        if [ "$epoch" -gt "$best_epoch" ]; then
+            best_epoch="$epoch"
+            best="$fname"
+        fi
+    done
+    echo "$best"
+}
+
+# ---- Freeze time ----
+# For a session: the last heartbeat it wrote. Heartbeats at or after the next
+# session's start (or the crash detection time) belong to the recovery boot
+# and are ignored, which also covers short stalls earlier in the segment.
+# Without a session: the newest heartbeat overall (live analysis).
+find_freeze_time() {
+    local session_id="${1:-}"
+    local last_ts=0
+
+    if [ -n "$session_id" ] && [[ "$session_id" =~ _([0-9]+)$ ]]; then
+        local session_start="${BASH_REMATCH[1]}"
+        local cutoff=0 sf detected detected_epoch nxt
+        sf=$(find_session_file "$session_id" 2>/dev/null) || sf=""
+        if [ -n "$sf" ] && [ -f "$sf" ]; then
+            detected=$(session_field "$sf" detected_at)
+            if [ -n "$detected" ]; then
+                detected_epoch=$(date -d "$detected" +%s 2>/dev/null || echo 0)
+                [ "$detected_epoch" -gt 0 ] && cutoff=$detected_epoch
+            fi
+        fi
+        nxt=$(next_session_start "$session_start")
+        if [ "$nxt" -gt 0 ] && { [ "$cutoff" -eq 0 ] || [ $((nxt - 1)) -lt "$cutoff" ]; }; then
+            cutoff=$((nxt - 1))
+        fi
+
+        # Candidate segments by mtime (a segment of this session was last
+        # written no later than one segment length after the cutoff).
+        local seglen="${FD_HEARTBEAT_SEGMENT:-600}" candidates f
+        local -a find_args=(-maxdepth 1 -name 'heartbeat_*.log' -newermt "@$((session_start - seglen - 100))")
+        [ "$cutoff" -gt 0 ] && find_args+=(! -newermt "@$((cutoff + seglen + 100))")
+        candidates=$(find "$FD_LOGS" "${find_args[@]}" -printf '%T@ %p\n' 2>/dev/null | sort -rn | cut -d' ' -f2- || true)
+        local line ts
+        while IFS= read -r f; do
+            [ -f "$f" ] || continue
+            while IFS= read -r line; do
+                ts=$(epoch_int "${line%% *}")
+                [ -n "$ts" ] || continue
+                [ "$ts" -ge "$session_start" ] || continue
+                if [ "$cutoff" -gt 0 ] && [ "$ts" -gt "$cutoff" ]; then continue; fi
+                [ "$ts" -gt "$last_ts" ] && last_ts=$ts
+            done < <(tail -n 700 "$f" 2>/dev/null)
+            # Newest candidate that yielded anything is enough
+            [ "$last_ts" -gt 0 ] && break
+        done <<< "$candidates"
+        echo "$last_ts"
+        return 0
+    fi
+
+    # Default: latest heartbeat (current/live analysis). Segment names embed
+    # sortable timestamps — only the newest file matters.
+    local newest tail_line ts
+    newest=$(ls -1 "$FD_LOGS"/heartbeat_*.log 2>/dev/null | sort | tail -1 || true)
+    if [ -n "$newest" ]; then
+        while IFS= read -r tail_line; do
+            ts=$(epoch_int "${tail_line%% *}")
+            [ -n "$ts" ] && last_ts=$ts
+        done < <(tail -n 3 "$newest" 2>/dev/null)
+    fi
+    echo "$last_ts"
 }
 
 # ---- Scoring ----
@@ -186,32 +378,44 @@ KERNEL_EVIDENCE=""
 PSTORE_INFO=""
 CPU_FREQ_INFO=""
 CONTEXT_INFO=""
+THERMAL_INFO=""
+CONTEXT_NOTE=""
+GPU_EVIDENCE=""
+OOM_EVIDENCE=""
+NVME_EVIDENCE=""
+
+reset_analysis_state() {
+    SCORE_GPU=0; SCORE_OOM=0; SCORE_NVME=0; SCORE_MEM=0
+    SCORE_THERMAL=0; SCORE_LEAK=0; SCORE_KERNEL=0
+    GPU_POWER_ANOMALY=0; PROCESS_TRIGGER=""
+    KERNEL_EVIDENCE=""; PSTORE_INFO=""; CPU_FREQ_INFO=""; CONTEXT_INFO=""
+    THERMAL_INFO=""; CONTEXT_NOTE=""
+    GPU_EVIDENCE=""; OOM_EVIDENCE=""; NVME_EVIDENCE=""
+}
 
 # ---- Kernel fault analysis (the 2026-06 RCA killer category) ----
-# Scans the captured dmesg stream AND — when analyzing a crashed session —
-# the previous boot's journal for oops/GPF/lockup/MCE signatures. These are
-# kernel-level faults userspace cannot cause; their presence reclassifies
-# the whole incident.
-KERNEL_FAULT_PATTERN='BUG:|Oops|general protection|soft lockup|hung task|double fault|stack guard|invalid opcode|machine check|mce:.*(error|bank)|page fault.*kernel|RIP: 0010'
+# Scans the captured dmesg stream AND the kernel journal of the analysed boot
+# for oops/GPF/lockup/MCE signatures. Case-sensitive and anchored to the
+# kernel's own wording: a case-insensitive "Oops"/"BUG:" also matches
+# whoopsie and "debug:" in userspace logs.
+KERNEL_FAULT_PATTERN='Oops[: -]|BUG: |kernel BUG at|general protection fault|double fault|invalid opcode:|soft lockup - CPU|INFO: task .* blocked for more than|Kernel panic|[Mm]achine [Cc]heck|mce: \[Hardware Error\]|mce:.*(error|bank)|RIP: 0010:'
 
 analyze_kernel_faults() {
     local freeze_ts="$1"
     local matches jmatches
-    matches=$(grep_dmesg "$KERNEL_FAULT_PATTERN" | grep -vi 'MCE: In-kernel' || true)
+    matches=$(grep_dmesg "$KERNEL_FAULT_PATTERN" "$freeze_ts" "$EVIDENCE_WINDOW" cs | { grep -v 'MCE: In-kernel' || true; })
 
-    # Crashed-session analysis: the decisive lines usually live in the
-    # *previous boot's* journal (this is how the bit-flip GPF was found).
-    if [ -n "${ANALYZE_SESSION:-}" ] && sudo -n true 2>/dev/null; then
-        jmatches=$(sudo -n journalctl -b -1 -o short-precise --no-pager 2>/dev/null | \
-            grep -aiE "$KERNEL_FAULT_PATTERN" | grep -vi 'MCE: In-kernel' | head -40 || true)
-        if [ -n "$jmatches" ]; then
-            matches+="${matches:+$'\n'}[journal -b -1]"$'\n'"$jmatches"
-        fi
+    # The decisive lines usually live in the journal of the crashed boot
+    # (this is how the bit-flip GPF was found).
+    jmatches=$(journalctl_k "$KERNEL_FAULT_PATTERN" "$freeze_ts" "$EVIDENCE_WINDOW" cs | \
+        { grep -v 'MCE: In-kernel' || true; } | tail -n 40)
+    if [ -n "$jmatches" ]; then
+        matches+="${matches:+$'\n'}[journal]"$'\n'"$jmatches"
     fi
 
-    if echo "$matches" | grep -qiE 'general protection|Oops|BUG:|double fault|machine check'; then
+    if echo "$matches" | grep -qE 'general protection fault|Oops|BUG: |kernel BUG at|double fault|[Mm]achine [Cc]heck|mce: \[Hardware Error\]|Kernel panic'; then
         SCORE_KERNEL=4
-    elif echo "$matches" | grep -qiE 'soft lockup|hung task|invalid opcode'; then
+    elif echo "$matches" | grep -qE 'soft lockup|blocked for more than|invalid opcode'; then
         SCORE_KERNEL=3
     fi
     KERNEL_EVIDENCE="$matches"
@@ -240,20 +444,21 @@ analyze_pstore() {
 analyze_cpu_freq() {
     local freeze_ts="$1" window=120
     local n=0 max_seen=0 boost_last="?" taint_last="?" nhi_max=0 f
-    for f in $(recent_stream_files cpu); do
+    local boost_ts=-1 taint_ts=-1 fields ts age field v
+    for f in $(recent_stream_files cpu "$freeze_ts" "$window"); do
         while IFS='|' read -ra fields; do
-            local ts=${fields[0]}
-            [[ "$ts" =~ ^[0-9]+$ ]] || continue
-            (( freeze_ts - ts <= window && freeze_ts - ts >= 0 )) 2>/dev/null || continue
-            local field
+            ts=$(epoch_int "${fields[0]:-}")
+            [ -n "$ts" ] || continue
+            age=$((freeze_ts - ts))
+            (( age >= 0 && age <= window )) || continue
             for field in "${fields[@]}"; do
                 case "$field" in
-                    fmax=*)  local v=${field#fmax=}
+                    fmax=*)  v=${field#fmax=}
                              [ "$v" -gt "$max_seen" ] 2>/dev/null && max_seen=$v ;;
-                    nhi=*)   local h=${field#nhi=}
-                             [ "$h" -gt "$nhi_max" ] 2>/dev/null && nhi_max=$h ;;
-                    boost=*) boost_last=${field#boost=} ;;
-                    taint=*) taint_last=${field#taint=} ;;
+                    nhi=*)   v=${field#nhi=}
+                             [ "$v" -gt "$nhi_max" ] 2>/dev/null && nhi_max=$v ;;
+                    boost=*) if [ "$ts" -ge "$boost_ts" ]; then boost_last=${field#boost=}; boost_ts=$ts; fi ;;
+                    taint=*) if [ "$ts" -ge "$taint_ts" ]; then taint_last=${field#taint=}; taint_ts=$ts; fi ;;
                 esac
             done
             n=$((n + 1))
@@ -266,13 +471,23 @@ analyze_cpu_freq() {
 
 # ---- Context snapshot of the analyzed session ----
 load_context() {
-    local id="${ANALYZE_SESSION:-}" ctx=""
-    [ -n "$id" ] && ctx="$FD_LOGS/context_${id}.log"
-    if [ ! -f "$ctx" ]; then
+    local id="${ANALYZE_SESSION:-}" ctx="" b
+    CONTEXT_NOTE=""
+    if [ -n "$id" ]; then
+        ctx="$FD_LOGS/context_${id}.log"
+        if [ ! -f "$ctx" ]; then
+            ctx=""
+            for b in "${FD_ARCHIVE:-/nonexistent}/crash_${id}_"*/context_"${id}".log; do
+                [ -f "$b" ] && { ctx="$b"; break; }
+            done
+        fi
+    else
         ctx=$(ls -1t "$FD_LOGS"/context_*.log 2>/dev/null | head -1 || true)
     fi
     if [ -n "$ctx" ] && [ -f "$ctx" ]; then
         CONTEXT_INFO=$(grep -aE '^(Linux|cmdline|bios_version|bios_date|microcode|boost|governor|tainted|amd_pstate)' "$ctx" 2>/dev/null | sed 's/^/  /' || true)
+    elif [ -n "$id" ]; then
+        CONTEXT_NOTE="  (no context snapshot recorded for this session)"
     fi
     return 0
 }
@@ -281,24 +496,21 @@ load_context() {
 # directly. They must be called as plain statements, never in $(...) —
 # a subshell would silently discard the scores (that exact bug shipped
 # in v2: GPU/OOM/NVMe severity always displayed NONE).
-GPU_EVIDENCE=""
-OOM_EVIDENCE=""
-NVME_EVIDENCE=""
+
+GPU_PATTERN='amdgpu.*ring.*timeout|amdgpu.*fence.*timeout|amdgpu.*GPU fault|amdgpu.*guilty|amdgpu.*reset|drm.*atomic.*check.*fail|drm.*timed out'
 
 analyze_gpu() {
     local freeze_ts="$1"
-    local matches
-    matches=$(grep_dmesg "amdgpu.*ring.*timeout|amdgpu.*fence.*timeout|amdgpu.*GPU fault|amdgpu.*guilty|amdgpu.*reset|drm.*atomic.*check.*fail|drm.*timed out")
-    local count
+    local matches count
+    matches=$(grep_dmesg "$GPU_PATTERN" "$freeze_ts")
     count=$(echo "$matches" | grep -c . 2>/dev/null || true)
     count=${count:-0}
 
-    # If dmesg logs are empty, fall back to journalctl (persists across GPU recovery)
+    # If the dmesg stream has nothing, fall back to the kernel journal of the
+    # analysed boot (persists across GPU recovery).
     if [ "$count" -eq 0 ]; then
-        local jmatches jsince
-        jsince=$(journalctl_since_window "$freeze_ts" 600)
-        jmatches=$(journalctl_k "amdgpu.*ring.*timeout|amdgpu.*fence.*timeout|amdgpu.*GPU fault|amdgpu.*guilty|amdgpu.*reset|drm.*atomic.*check.*fail|drm.*timed out|gpu_recovery" "$jsince")
-        local jcount
+        local jmatches jcount
+        jmatches=$(journalctl_k "$GPU_PATTERN" "$freeze_ts")
         jcount=$(echo "$jmatches" | grep -c . 2>/dev/null || true)
         jcount=${jcount:-0}
         if [ "$jcount" -gt 0 ]; then
@@ -319,45 +531,48 @@ analyze_gpu() {
     GPU_EVIDENCE="$matches"
 }
 
+# Hang signature: sustained high power draw at low utilisation. Needs at
+# least 3 consecutive samples above 4 W per busy-% AND an absolute power
+# above idle (an idle APU reports whole-SoC power, so 5 W at 1% busy is
+# normal there).
+GPU_ANOMALY_MIN_RUN=3
+GPU_ANOMALY_MIN_WATTS=20
+GPU_ANOMALY_MAX_BUSY=50
+
 analyze_gpu_power_anomaly() {
     local freeze_ts="$1"
-    local window=120
-    local anomaly_found=false
-    local highest_ratio=0
+    local window=120 run=0 best_run=0 highest_x100=0
+    local f fields ts age busy power field pc ratio_x100
 
-    for f in $(recent_stream_files gpu); do
-        [ -f "$f" ] || continue
+    for f in $(recent_stream_files gpu "$freeze_ts" "$window"); do
         while IFS='|' read -ra fields; do
-            local ts=${fields[0]}
-            [ -z "$ts" ] && continue
-            (( freeze_ts - ts <= window )) 2>/dev/null || continue
-            local busy=0 power=0 field
+            ts=$(epoch_int "${fields[0]:-}")
+            [ -n "$ts" ] || continue
+            age=$((freeze_ts - ts))
+            (( age >= 0 && age <= window )) || continue
+            busy=""; power=""
             for field in "${fields[@]}"; do
                 case "$field" in
                     busy=*) busy=${field#busy=} ;;
                     power=*) power=${field#power=} ;;
                 esac
             done
-            if [ -n "$busy" ] && [ -n "$power" ] && [ "$busy" -gt 0 ] 2>/dev/null && command -v bc &>/dev/null; then
-                local ratio
-                ratio=$(echo "scale=2; $power / $busy" | bc 2>/dev/null || true)
-                if [ -n "$ratio" ]; then
-                    local cmp_high cmp_thresh
-                    cmp_high=$(echo "$ratio > $highest_ratio" | bc 2>/dev/null || true)
-                    cmp_thresh=$(echo "$ratio > 4.0" | bc 2>/dev/null || true)
-                    if [ "$cmp_high" = 1 ]; then
-                        highest_ratio=$ratio
-                    fi
-                    if [ "$cmp_thresh" = 1 ]; then
-                        anomaly_found=true
-                    fi
-                fi
+            busy="${busy%%.*}"
+            if [[ "$busy" =~ ^[0-9]+$ ]] && [ "$busy" -gt 0 ] && [ "$busy" -le "$GPU_ANOMALY_MAX_BUSY" ] \
+                && pc=$(to_centi "$power") \
+                && [ "$pc" -ge $((GPU_ANOMALY_MIN_WATTS * 100)) ] && [ "$pc" -gt $((400 * busy)) ]; then
+                run=$((run + 1))
+                ratio_x100=$((pc / busy))
+                [ "$ratio_x100" -gt "$highest_x100" ] && highest_x100=$ratio_x100
+                [ "$run" -gt "$best_run" ] && best_run=$run
+            else
+                run=0
             fi
         done < "$f"
     done
 
-    if [ "$anomaly_found" = true ]; then
-        GPU_POWER_ANOMALY=$highest_ratio
+    if [ "$best_run" -ge "$GPU_ANOMALY_MIN_RUN" ]; then
+        GPU_POWER_ANOMALY=$(printf '%d.%02d' $((highest_x100 / 100)) $((highest_x100 % 100)))
         if [ "$SCORE_GPU" -lt 3 ]; then
             SCORE_GPU=3
         fi
@@ -368,36 +583,36 @@ analyze_process_triggers() {
     local freeze_ts="$1"
     local window=120
     local evidence=""
-    local -A early_pids late_pids late_names
+    local -A early_pids=() late_pids=() late_names=()
     local early_seen=false
     local xorg_early_rss=0 xorg_late_rss=0
+    local f fields ts age field top3_field xpss_val proc procs pid pname
 
-    for f in $(recent_stream_files fast); do
-        [ -f "$f" ] || continue
+    for f in $(recent_stream_files fast "$freeze_ts" "$window"); do
         while IFS='|' read -ra fields; do
-            local ts=${fields[0]}
-            [ -z "$ts" ] && continue
-            local age=$((freeze_ts - ts))
-            (( age <= window )) 2>/dev/null || continue
-            local top3_field="" xpss_val=""
+            ts=$(epoch_int "${fields[0]:-}")
+            [ -n "$ts" ] || continue
+            age=$((freeze_ts - ts))
+            (( age >= 0 && age <= window )) || continue
+            top3_field=""; xpss_val=""
             for field in "${fields[@]}"; do
                 case "$field" in
                     xpss=*) xpss_val=${field#xpss=} ;;
                     top3=*) top3_field=${field#top3=} ;;
                 esac
             done
-            # Mark early vs late samples
+            [[ "$xpss_val" =~ ^[0-9]+$ ]] || xpss_val=""
+            # Mark early vs late samples (oldest sample in the window = early)
             if [ "$age" -gt $((window / 2)) ] && [ "$early_seen" = false ]; then
                 early_seen=true
                 if [ -n "$xpss_val" ]; then
                     xorg_early_rss=$xpss_val
                 fi
-                # Parse top3 for early PIDs
                 if [ -n "$top3_field" ]; then
                     IFS=';' read -ra procs <<< "$top3_field"
                     for proc in "${procs[@]}"; do
                         [ -z "$proc" ] && continue
-                        local pid="${proc%%,*}"
+                        pid="${proc%%,*}"
                         [ -n "$pid" ] && early_pids["$pid"]=1
                     done
                 fi
@@ -409,8 +624,8 @@ analyze_process_triggers() {
                     IFS=';' read -ra procs <<< "$top3_field"
                     for proc in "${procs[@]}"; do
                         [ -z "$proc" ] && continue
-                        local pid="${proc%%,*}"
-                        local pname="${proc#*,}"
+                        pid="${proc%%,*}"
+                        pname="${proc#*,}"
                         pname="${pname%%,*}"
                         [ -n "$pid" ] && late_pids["$pid"]=1
                         [ -n "$pid" ] && [ -n "$pname" ] && late_names["$pid"]="$pname"
@@ -424,8 +639,9 @@ analyze_process_triggers() {
     local new_procs=""
     for pid in "${!late_pids[@]}"; do
         [ -n "$pid" ] || continue
+        [ "$early_seen" = true ] || break   # nothing to compare against
         if [ -z "${early_pids[$pid]:-}" ]; then
-            local pname="${late_names[$pid]:-$pid}"
+            pname="${late_names[$pid]:-$pid}"
             [ -n "$new_procs" ] && new_procs+=", "
             new_procs+="$pname(pid=$pid)"
         fi
@@ -444,15 +660,15 @@ analyze_process_triggers() {
     fi
 
     # Per-process RSS growth from watchdog in last 5 minutes
-    local -A watchdog_rss_early watchdog_rss_late watchdog_pname
-    for f in $(recent_stream_files watchdog); do
-        [ -f "$f" ] || continue
+    local -A watchdog_rss_early=() watchdog_rss_late=() watchdog_pname=()
+    local wpid wrss wname
+    for f in $(recent_stream_files watchdog "$freeze_ts" 300); do
         while IFS='|' read -ra fields; do
-            local ts=${fields[0]}
-            [ -z "$ts" ] && continue
-            local age=$((freeze_ts - ts))
-            (( age <= 300 )) 2>/dev/null || continue
-            local wpid="" wrss="" wname="" field
+            ts=$(epoch_int "${fields[0]:-}")
+            [ -n "$ts" ] || continue
+            age=$((freeze_ts - ts))
+            (( age >= 0 && age <= 300 )) || continue
+            wpid=""; wrss=""; wname=""
             for field in "${fields[@]}"; do
                 case "$field" in
                     pid=*) wpid=${field#pid=} ;;
@@ -465,22 +681,23 @@ analyze_process_triggers() {
                 watchdog_rss_early["$wpid"]=$wrss
                 watchdog_pname["$wpid"]=$wname
             elif [ "$age" -le 150 ]; then
-                watchdog_rss_late["$wpid"]=$wrss
+                watchdog_rss_late["$wpid"]=$wrss      # oldest-first walk: last write is the newest sample
                 watchdog_pname["$wpid"]=$wname
             fi
         done < "$f"
     done
 
-    local leak_procs=""
+    local leak_procs="" early late e_int l_int delta
     for pid in "${!watchdog_rss_late[@]}"; do
         [ -n "$pid" ] || continue
-        local early=${watchdog_rss_early[$pid]:-0}
-        local late=${watchdog_rss_late[$pid]:-0}
-        local e_int=${early%.*} l_int=${late%.*}
-        if [ "$early" != "0" ] && [ "$late" != "0" ] && [ "$e_int" -gt 0 ] && [ "$l_int" -gt 0 ]; then
-            local delta=$((l_int - e_int))
+        early=${watchdog_rss_early[$pid]:-0}
+        late=${watchdog_rss_late[$pid]:-0}
+        e_int=${early%.*}; l_int=${late%.*}
+        [[ "$e_int" =~ ^[0-9]+$ && "$l_int" =~ ^[0-9]+$ ]] || continue
+        if [ "$e_int" -gt 0 ] && [ "$l_int" -gt 0 ]; then
+            delta=$((l_int - e_int))
             if [ "$delta" -gt 20 ]; then
-                local pname="${watchdog_pname[$pid]:-pid=$pid}"
+                pname="${watchdog_pname[$pid]:-pid=$pid}"
                 [ -n "$leak_procs" ] && leak_procs+=", "
                 leak_procs+="${pname}(+${delta}MB RSS)"
             fi
@@ -497,9 +714,8 @@ analyze_process_triggers() {
 
 analyze_oom() {
     local freeze_ts="$1"
-    local matches
-    matches=$(grep_dmesg "Out of memory|invoked oom-killer|Killed process")
-    local count
+    local matches count
+    matches=$(grep_dmesg "Out of memory|invoked oom-killer|Killed process" "$freeze_ts")
     count=$(echo "$matches" | grep -c . 2>/dev/null || true)
     count=${count:-0}
     if [ "$count" -gt 0 ]; then
@@ -510,11 +726,11 @@ analyze_oom() {
 
 analyze_nvme() {
     local freeze_ts="$1"
-    local matches
-    # \bfault: plain "fault" also matches "default_ps_max_latency_us"
-    # in every captured kernel cmdline (false positive)
-    matches=$(grep_dmesg "nvme.*I/O error|nvme.*abort|nvme.*timeout|nvme.*\bfault|nvme.*controller (down|reset)")
-    local count
+    local matches count
+    # Anchored on the driver prefix ("nvme0:", "nvme nvme0:", "nvme0n1:"):
+    # a bare "nvme.*timeout" also matched kernel command lines naming
+    # nvme_core.* next to amdgpu.lockup_timeout.
+    matches=$(grep_dmesg "nvme[^ ]*: .*(I/O error|abort|timeout|\bfault|controller (is )?(down|reset))" "$freeze_ts")
     count=$(echo "$matches" | grep -c . 2>/dev/null || true)
     count=${count:-0}
     if [ "$count" -gt 0 ]; then
@@ -525,58 +741,78 @@ analyze_nvme() {
 
 analyze_memory_pressure() {
     local freeze_ts="$1"
-    local evidence=""
+    local psi_evidence="" swap_evidence="" swap_seen=false
+    local f fields ts age field psimf swapf swapt swapc
 
-    for f in $(recent_stream_files fast); do
-        [ -f "$f" ] || continue
+    for f in $(recent_stream_files fast "$freeze_ts" 300); do
         while IFS='|' read -ra fields; do
-            local ts=${fields[0]}
-            [ -z "$ts" ] && continue
-            (( freeze_ts - ts <= 300 )) 2>/dev/null || continue
-            local psimf=0 swapf=0 oomd=0 field
+            ts=$(epoch_int "${fields[0]:-}")
+            [ -n "$ts" ] || continue
+            age=$((freeze_ts - ts))
+            (( age >= 0 && age <= 300 )) || continue
+            psimf=""; swapf=""; swapt=""; swapc=""
             for field in "${fields[@]}"; do
                 case "$field" in
                     psimf=*) psimf=${field#psimf=} ;;
                     swapf=*) swapf=${field#swapf=} ;;
-                    oomd=*)  oomd=${field#oomd=} ;;
+                    swapt=*) swapt=${field#swapt=} ;;
+                    swapc=*) swapc=${field#swapc=} ;;
                 esac
             done
-            if [ -n "$psimf" ] && (( ${psimf%.*} > 80 )) 2>/dev/null; then
-                evidence+="psi_mem_full=$psimf at ts=$ts"$'\n'
+            psimf="${psimf%%.*}"; swapf="${swapf%%.*}"; swapt="${swapt%%.*}"; swapc="${swapc%%.*}"
+            if [[ "$psimf" =~ ^[0-9]+$ ]] && [ "$psimf" -gt 80 ]; then
+                psi_evidence+="psi_mem_full=$psimf at ts=$ts"$'\n'
             fi
-            if [ -n "$swapf" ] && (( ${swapf%.*} < 100 )) 2>/dev/null; then
-                evidence+="swap_free_mb=$swapf at ts=$ts"$'\n'
+            # A machine without swap always reports swapf=0: only count low
+            # swap when swap exists (swapt>0 if recorded, otherwise any
+            # sample that ever showed free or cached swap).
+            if [[ "$swapt" =~ ^[0-9]+$ ]]; then
+                [ "$swapt" -gt 0 ] && swap_seen=true
+            elif { [[ "$swapf" =~ ^[0-9]+$ ]] && [ "$swapf" -gt 0 ]; } || { [[ "$swapc" =~ ^[0-9]+$ ]] && [ "$swapc" -gt 0 ]; }; then
+                swap_seen=true
+            fi
+            if [[ "$swapf" =~ ^[0-9]+$ ]] && [ "$swapf" -lt 100 ]; then
+                swap_evidence+="swap_free_mb=$swapf at ts=$ts"$'\n'
             fi
         done < "$f"
     done
 
-    if [ -n "$evidence" ]; then
+    if [ -n "$psi_evidence" ]; then
+        SCORE_MEM=3
+    elif [ "$swap_seen" = true ] && [ -n "$swap_evidence" ]; then
         SCORE_MEM=3
     fi
 }
 
 analyze_thermal() {
     local freeze_ts="$1"
-    local max_gpu=0 max_cpu=0
-    for f in $(recent_stream_files fast); do
-        [ -f "$f" ] || continue
+    local max_gpu=0 max_cpu=0 f fields ts age field gtemp ctemp
+    for f in $(recent_stream_files fast "$freeze_ts" 300); do
         while IFS='|' read -ra fields; do
-            local ts=${fields[0]}
-            (( freeze_ts - ts <= 300 )) 2>/dev/null || continue
-            local gtemp=0 ctemp=0 field
+            ts=$(epoch_int "${fields[0]:-}")
+            [ -n "$ts" ] || continue
+            age=$((freeze_ts - ts))
+            (( age >= 0 && age <= 300 )) || continue
+            gtemp=0; ctemp=0
             for field in "${fields[@]}"; do
                 case "$field" in
                     gtemp=*) gtemp=${field#gtemp=} ;;
                     ctemp=*) ctemp=${field#ctemp=} ;;
                 esac
             done
-            local gint=${gtemp%.*}
-            if [ "$gint" -gt "$max_gpu" ] 2>/dev/null; then
-                max_gpu=$gint
-            fi
+            gtemp=${gtemp%%.*}; ctemp=${ctemp%%.*}
+            [[ "$gtemp" =~ ^[0-9]+$ ]] && [ "$gtemp" -gt "$max_gpu" ] && max_gpu=$gtemp
+            [[ "$ctemp" =~ ^[0-9]+$ ]] && [ "$ctemp" -gt "$max_cpu" ] && max_cpu=$ctemp
         done < "$f"
     done
-    if [ "$max_gpu" -gt 95 ] 2>/dev/null; then SCORE_THERMAL=3; fi
+    THERMAL_INFO=""
+    if [ "$max_gpu" -gt 95 ]; then
+        THERMAL_INFO+="GPU ${max_gpu}°C "
+    fi
+    if [ "$max_cpu" -gt 95 ]; then
+        THERMAL_INFO+="CPU ${max_cpu}°C "
+    fi
+    if [ -n "$THERMAL_INFO" ]; then SCORE_THERMAL=3; fi
 }
 
 analyze_leak() {
@@ -596,30 +832,27 @@ check_same_boot_crashes() {
     local sessions_list=""
 
     # Get this session's start time for ordering
-    local cur_start=""
+    local cur_start="" cur_sf
     if [ -n "$current_session" ]; then
-        local cur_sf
         cur_sf=$(find_session_file "$current_session" 2>/dev/null) || cur_sf=""
         if [ -n "$cur_sf" ]; then
-            cur_start=$(grep -o '"started_at": *"[^"]*"' "$cur_sf" 2>/dev/null | head -1 | cut -d'"' -f4)
+            cur_start=$(session_field "$cur_sf" started_at)
         fi
     fi
 
+    local f fname bid st f_start detected
     for f in "$FD_LOGS/sessions/"*.session; do
         [ -f "$f" ] || continue
         [ -L "$f" ] && continue
-        local fname bid st
         fname=$(basename "$f" .session)
-        bid=$(grep -o '"boot_id": *"[^"]*"' "$f" 2>/dev/null | head -1 | cut -d'"' -f4)
-        st=$(grep -o '"status": *"[^"]*"' "$f" 2>/dev/null | head -1 | cut -d'"' -f4)
+        bid=$(session_field "$f" boot_id)
+        st=$(session_field "$f" status)
         if [ "$bid" = "$boot_id" ] && [ "$st" = "crashed" ] && [ "$fname" != "$current_session" ]; then
             # Only count crashes that occurred before this session started
-            local f_start
-            f_start=$(grep -o '"started_at": *"[^"]*"' "$f" 2>/dev/null | head -1 | cut -d'"' -f4)
+            f_start=$(session_field "$f" started_at)
             if [ -z "$cur_start" ] || [ -z "$f_start" ] || [[ "$f_start" < "$cur_start" ]]; then
                 crash_count=$((crash_count + 1))
-                local detected
-                detected=$(grep -o '"detected_at": *"[^"]*"' "$f" 2>/dev/null | head -1 | cut -d'"' -f4)
+                detected=$(session_field "$f" detected_at)
                 [ -n "$detected" ] && sessions_list+="    $detected  $fname"$'\n'
             fi
         fi
@@ -627,6 +860,7 @@ check_same_boot_crashes() {
     if [ "$crash_count" -gt 0 ]; then
         echo "$crash_count|$sessions_list"
     fi
+    return 0
 }
 
 # ---- Report generation ----
@@ -648,9 +882,23 @@ severity_blocks() {
     esac
 }
 
+# The segment of <stream> that was being written at the freeze.
+excerpt_file() {
+    local stream="$1" freeze_ts="$2" f mt best=""
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        mt=$(stat -c %Y "$f" 2>/dev/null) || continue
+        [ "$mt" -le $((freeze_ts + 300)) ] && best="$f"
+        [ -n "$best" ] || best="$f"
+    done < <(segment_files "$stream" "$freeze_ts" 900 6)
+    echo "$best"
+}
+
 generate_report() {
     local freeze_ts="$1"
     local report_file="$2"
+
+    reset_analysis_state
 
     local ftime_str
     ftime_str=$(date -d "@$freeze_ts" --iso-8601=seconds 2>/dev/null || echo "$freeze_ts")
@@ -671,7 +919,18 @@ generate_report() {
     load_context
 
     local same_boot_info
-    same_boot_info=$(check_same_boot_crashes "${CURRENT_BOOT:-}" "${ANALYZE_SESSION:-}")
+    same_boot_info=$(check_same_boot_crashes "${ANALYZE_BOOT:-$CURRENT_BOOT}" "${ANALYZE_SESSION:-}")
+
+    # Section visibility (both focus flags together mean "everything")
+    local show_gpu=true show_oom=true show_nvme=true show_mem=true
+    local show_thermal=true show_leak=true show_trigger=true
+    if [ "$GPU_ONLY" = true ] && [ "$MEMORY_ONLY" = false ]; then
+        show_oom=false; show_nvme=false; show_mem=false; show_leak=false; show_trigger=false
+    elif [ "$MEMORY_ONLY" = true ] && [ "$GPU_ONLY" = false ]; then
+        show_gpu=false; show_nvme=false; show_thermal=false
+    fi
+    local ev_lines=5
+    [ "$QUICK_MODE" = true ] && ev_lines=3
 
     {
         echo "FREEZE DIAGNOSIS REPORT — $ftime_str"
@@ -688,6 +947,9 @@ generate_report() {
         if [ -n "$CONTEXT_INFO" ]; then
             echo "SESSION CONTEXT (kernel / firmware / freq posture)"
             echo "$CONTEXT_INFO"
+        elif [ -n "$CONTEXT_NOTE" ]; then
+            echo "SESSION CONTEXT"
+            echo "$CONTEXT_NOTE"
         fi
         echo ""
 
@@ -719,13 +981,13 @@ generate_report() {
         fi
 
         # GPU
-        if [ "$GPU_ONLY" = false ] || [ "$GPU_ONLY" = true ]; then
+        if [ "$show_gpu" = true ]; then
             echo "$(severity_blocks "$SCORE_GPU") GPU HANG ($(severity_label "$SCORE_GPU"))"
             if [ -n "$gpu_evidence" ]; then
-                echo "$gpu_evidence" | tail -5 | while IFS= read -r l; do echo "  $l"; done
+                echo "$gpu_evidence" | tail -n "$ev_lines" | while IFS= read -r l; do echo "  $l"; done
             fi
             if [ "$GPU_POWER_ANOMALY" != 0 ]; then
-                echo "  GPU power anomaly: ${GPU_POWER_ANOMALY}W per % busy (threshold >4.0)"
+                echo "  GPU power anomaly: ${GPU_POWER_ANOMALY}W per % busy (threshold >4.0, sustained)"
             fi
             if [ -z "$gpu_evidence" ] && [ "$GPU_POWER_ANOMALY" = 0 ]; then
                 echo "  No GPU fault evidence in dmesg or journal."
@@ -734,10 +996,10 @@ generate_report() {
         fi
 
         # OOM
-        if [ "$MEMORY_ONLY" = false ] && [ "$GPU_ONLY" = false ]; then
+        if [ "$show_oom" = true ]; then
             echo "$(severity_blocks "$SCORE_OOM") OOM ($(severity_label "$SCORE_OOM"))"
             if [ -n "$oom_evidence" ]; then
-                echo "$oom_evidence" | tail -5 | while IFS= read -r l; do echo "  $l"; done
+                echo "$oom_evidence" | tail -n "$ev_lines" | while IFS= read -r l; do echo "  $l"; done
             else
                 echo "  No OOM killer activity in dmesg or journal."
             fi
@@ -745,10 +1007,10 @@ generate_report() {
         fi
 
         # NVMe
-        if [ "$GPU_ONLY" = false ] && [ "$MEMORY_ONLY" = false ]; then
+        if [ "$show_nvme" = true ]; then
             echo "$(severity_blocks "$SCORE_NVME") NVMe ($(severity_label "$SCORE_NVME"))"
             if [ -n "$nvme_evidence" ]; then
-                echo "$nvme_evidence" | tail -5 | while IFS= read -r l; do echo "  $l"; done
+                echo "$nvme_evidence" | tail -n "$ev_lines" | while IFS= read -r l; do echo "  $l"; done
             else
                 echo "  No NVMe errors in dmesg or journal."
             fi
@@ -756,7 +1018,7 @@ generate_report() {
         fi
 
         # Memory pressure
-        if [ "$GPU_ONLY" = false ]; then
+        if [ "$show_mem" = true ]; then
             echo "$(severity_blocks "$SCORE_MEM") MEMORY PRESSURE ($(severity_label "$SCORE_MEM"))"
             if [ "$SCORE_MEM" -gt 0 ]; then
                 echo "  High memory pressure before freeze (PSI / swap)."
@@ -767,51 +1029,152 @@ generate_report() {
         fi
 
         # Thermal
-        echo "$(severity_blocks "$SCORE_THERMAL") THERMAL ($(severity_label "$SCORE_THERMAL"))"
-        if [ "$SCORE_THERMAL" -gt 0 ]; then
-            echo "  GPU/CPU temperature exceeded 95°C before freeze."
-        else
-            echo "  Temperatures within safe range."
+        if [ "$show_thermal" = true ]; then
+            echo "$(severity_blocks "$SCORE_THERMAL") THERMAL ($(severity_label "$SCORE_THERMAL"))"
+            if [ "$SCORE_THERMAL" -gt 0 ]; then
+                echo "  Temperature exceeded 95°C before freeze: ${THERMAL_INFO% }"
+            else
+                echo "  Temperatures within safe range."
+            fi
+            echo ""
         fi
-        echo ""
 
         # Process leak
-        echo "$(severity_blocks "$SCORE_LEAK") PROCESS LEAK ($(severity_label "$SCORE_LEAK"))"
-        if [ "$SCORE_LEAK" -gt 0 ]; then
-            echo "  Process RSS growth detected (see trigger analysis below)."
-        else
-            echo "  No significant memory leak detected."
+        if [ "$show_leak" = true ]; then
+            echo "$(severity_blocks "$SCORE_LEAK") PROCESS LEAK ($(severity_label "$SCORE_LEAK"))"
+            if [ "$SCORE_LEAK" -gt 0 ]; then
+                echo "  Process RSS growth detected (see trigger analysis below)."
+            else
+                echo "  No significant memory leak detected."
+            fi
+            echo ""
         fi
-        echo ""
 
         # Process trigger analysis
-        if [ -n "$PROCESS_TRIGGER" ]; then
+        if [ "$show_trigger" = true ] && [ -n "$PROCESS_TRIGGER" ]; then
             echo "PROCESS TRIGGER ANALYSIS (60s window before freeze)"
             echo "───────────────────────────────────────────────────"
             echo -n "$PROCESS_TRIGGER"
             echo ""
         fi
 
-        # Raw excerpts
-        echo "RAW LOG EXCERPTS (last 10 lines each stream)"
-        echo "─────────────────────────────────────────────"
-        for stream in heartbeat fast cpu gpu watchdog detailed dmesg; do
-            echo "--- $stream ---"
-            local lf
-            lf=$(ls -t "$FD_LOGS/${stream}_"*.log 2>/dev/null | head -1 || true)
-            if [ -n "$lf" ]; then
-                tail -10 "$lf" 2>/dev/null || echo "(empty)"
-            else
-                echo "(no logs)"
-            fi
-            echo ""
-        done
+        # Raw excerpts (not in the 1-page quick summary)
+        if [ "$QUICK_MODE" != true ]; then
+            echo "RAW LOG EXCERPTS (last 10 lines each stream)"
+            echo "─────────────────────────────────────────────"
+            local stream lf
+            for stream in heartbeat fast cpu gpu watchdog detailed dmesg; do
+                echo "--- $stream ---"
+                lf=$(excerpt_file "$stream" "$freeze_ts")
+                if [ -n "$lf" ]; then
+                    tail -10 "$lf" 2>/dev/null || echo "(empty)"
+                else
+                    echo "(no logs)"
+                fi
+                echo ""
+            done
+        fi
 
         echo "Full report saved to: $report_file"
     } > "$report_file"
 }
 
+# ---- Target resolution and analysis run ----
+# Resolves ANALYZE_* into a concrete session/boot and FREEZE_TS.
+# Returns 1 (after printing why) when there is nothing to analyse.
+resolve_target() {
+    local sf="" detected_fallback
+    session_file=""
+    FREEZE_TS=0
+
+    if [ "$ANALYZE_CURRENT" = true ]; then
+        ANALYZE_SESSION=""
+        ANALYZE_BOOT="$CURRENT_BOOT"
+    else
+        if [ -n "$ANALYZE_SESSION" ]; then
+            :
+        elif [ -n "$ANALYZE_BOOT" ]; then
+            ANALYZE_SESSION="$ANALYZE_BOOT"
+        else
+            crashed=$(latest_crashed_session)
+            if [ -z "$crashed" ]; then
+                echo "No crashed session found. Use --current for live analysis or --session <id>." >&2
+                return 1
+            fi
+            ANALYZE_SESSION="$crashed"
+        fi
+        # A bare boot id resolves to that boot's newest session
+        sf=$(find_session_file "$ANALYZE_SESSION" 2>/dev/null) || sf=""
+        if [ -n "$sf" ]; then
+            session_file="$sf"
+            ANALYZE_SESSION=$(basename "$sf" .session)
+        fi
+        ANALYZE_BOOT=$(session_id_to_boot "$ANALYZE_SESSION")
+        if [ -z "$sf" ]; then
+            if [[ ! "$ANALYZE_SESSION" =~ _[0-9]+$ ]]; then
+                if [ "$ANALYZE_SESSION" = "$CURRENT_BOOT" ]; then
+                    ANALYZE_CURRENT=true
+                    ANALYZE_SESSION=""
+                else
+                    echo "No session recorded for boot $ANALYZE_SESSION." >&2
+                    return 1
+                fi
+            fi
+            echo "Warning: no session marker found — using all available logs." >&2
+        fi
+    fi
+
+    if [ "$ANALYZE_CURRENT" = true ]; then
+        if [ "$(find_freeze_time "")" -eq 0 ]; then
+            echo "No heartbeat logs found. Ensure collectors are running." >&2
+            return 1
+        fi
+        FREEZE_TS=$(ts_epoch)
+        return 0
+    fi
+
+    FREEZE_TS=$(find_freeze_time "$ANALYZE_SESSION")
+    # Fallback: when pre-crash logs are purged, use session marker detected_at
+    if [ -z "$FREEZE_TS" ] || [ "$FREEZE_TS" -eq 0 ]; then
+        FREEZE_TS=0
+        if [ -n "$session_file" ] && [ -f "$session_file" ]; then
+            detected_fallback=$(session_field "$session_file" detected_at)
+            if [ -n "$detected_fallback" ]; then
+                FREEZE_TS=$(date -d "$detected_fallback" +%s 2>/dev/null || echo 0)
+                if [ "$FREEZE_TS" -ne 0 ]; then
+                    echo "Warning: pre-crash data purged — using detection time." >&2
+                fi
+            fi
+        fi
+        if [ "$FREEZE_TS" -eq 0 ]; then
+            echo "No heartbeat logs found. Ensure collectors are running." >&2
+            return 1
+        fi
+    fi
+    return 0
+}
+
+run_analysis() {
+    resolve_target || return 1
+    local report_file="${OUTPUT_FILE:-$FD_REPORTS/report_$(ts_dt).txt}"
+    mkdir -p "$(dirname "$report_file")" 2>/dev/null || true
+    generate_report "$FREEZE_TS" "$report_file"
+    echo ""
+    cat "$report_file"
+    return 0
+}
+
 # ---- Interactive menu ----
+reset_selection() {
+    ANALYZE_SESSION=""
+    ANALYZE_BOOT=""
+    ANALYZE_CURRENT=false
+    GPU_ONLY=false
+    MEMORY_ONLY=false
+    QUICK_MODE=false
+    OUTPUT_FILE=""
+}
+
 interactive_menu() {
     clear 2>/dev/null || true
     echo "╔══════════════════════════════════════════╗"
@@ -827,51 +1190,41 @@ interactive_menu() {
     echo "  [q] Quit"
     echo ""
 
-    read -r -p "  Choice: " choice
+    local choice=""
+    read -r -p "  Choice: " choice || { echo ""; exit 0; }
     case "$choice" in
         1)
-            CRASHED=$(check_crashed_sessions)
-            if [ -z "$CRASHED" ]; then
-                # Fallback: find any session file with "crashed" status
-                for s in "$FD_LOGS/sessions/"*.session; do
-                    [ -f "$s" ] || continue
-                    [ -L "$s" ] && continue
-                    local st
-                    st=$(grep -o '"status": *"[^"]*"' "$s" 2>/dev/null | head -1 | cut -d'"' -f4)
-                    if [ "$st" = "crashed" ]; then
-                        CRASHED=$(basename "$s" .session)
-                        break
-                    fi
-                done
-            fi
-            if [ -z "$CRASHED" ]; then
+            ANALYZE_CURRENT=false
+            local latest
+            latest=$(latest_crashed_session)
+            if [ -z "$latest" ]; then
                 echo "  No crashed session found. Run with --current for live analysis."
+                read -r -p "  Press Enter to continue..." || exit 0
             else
-                ANALYZE_SESSION="$CRASHED"
-                ANALYZE_BOOT=$(session_id_to_boot "$CRASHED")
-                echo "  Analyzing session: $CRASHED"
+                ANALYZE_SESSION="$latest"
+                ANALYZE_BOOT=$(session_id_to_boot "$latest")
+                echo "  Analyzing session: $latest"
             fi
             ;;
         2)
             echo "  Recorded sessions (* = current boot):"
+            local s fname status started bid marker
             for s in "$FD_LOGS/sessions/"*.session; do
                 [ -f "$s" ] || continue
                 [ -L "$s" ] && continue
-                local fname status started bid
                 fname=$(basename "$s" .session)
-                status=$(grep -o '"status": *"[^"]*"' "$s" 2>/dev/null | head -1 | cut -d'"' -f4)
-                started=$(grep -o '"started_at": *"[^"]*"' "$s" 2>/dev/null | head -1 | cut -d'"' -f4)
-                bid=$(grep -o '"boot_id": *"[^"]*"' "$s" 2>/dev/null | head -1 | cut -d'"' -f4)
-                local marker=" "
+                status=$(session_field "$s" status)
+                started=$(session_field "$s" started_at)
+                bid=$(session_field "$s" boot_id)
+                marker=" "
                 [ "$bid" = "$CURRENT_BOOT" ] && marker="*"
                 echo "  $marker $fname  $status  $started"
             done
-            read -r -p "  Press Enter to continue..."
-            return
+            read -r -p "  Press Enter to continue..." || exit 0
             ;;
         3)
             ANALYZE_CURRENT=false
-            read -r -p "  Enter session_id (or boot_id): " ANALYZE_SESSION
+            read -r -p "  Enter session_id (or boot_id): " ANALYZE_SESSION || exit 0
             ANALYZE_BOOT=$(session_id_to_boot "$ANALYZE_SESSION")
             ;;
         4)
@@ -893,133 +1246,39 @@ interactive_menu() {
             ;;
         *)
             echo "  Invalid choice."
-            read -r -p "  Press Enter..."
-            return
+            read -r -p "  Press Enter..." || exit 0
             ;;
     esac
+    return 0
+}
+
+interactive_loop() {
+    while true; do
+        interactive_menu
+        # Nothing selected (list sessions, errors, invalid key): back to the menu
+        if [ -n "$ANALYZE_SESSION" ] || [ -n "$ANALYZE_BOOT" ] || [ "$ANALYZE_CURRENT" = true ]; then
+            run_analysis || true
+            echo ""
+            read -r -p "Press Enter to continue..." || exit 0
+        fi
+        reset_selection
+    done
 }
 
 # ---- Main execution ----
-if [ "$HAD_ARGS" = false ] || [ "$INTERACTIVE_MODE" = true ]; then
-    INTERACTIVE_MODE=true
+main() {
+    if [ $# -gt 0 ]; then HAD_ARGS=true; fi
+    parse_args "$@"
+    CURRENT_BOOT=$(current_boot_id)
 
-    while true; do
-        interactive_menu
-
-        # If no analysis target was set (list sessions, or 'q' already exited), loop
-        if [ -z "$ANALYZE_SESSION" ] && [ -z "$ANALYZE_BOOT" ] && [ "$ANALYZE_CURRENT" = false ]; then
-            continue
-        fi
-
-        if [ "$ANALYZE_CURRENT" = true ]; then
-            ANALYZE_BOOT="$CURRENT_BOOT"
-        elif [ -n "$ANALYZE_SESSION" ]; then
-            ANALYZE_BOOT=$(session_id_to_boot "$ANALYZE_SESSION")
-        elif [ -z "$ANALYZE_BOOT" ]; then
-            crashed=$(check_crashed_sessions)
-            if [ -n "$crashed" ]; then
-                ANALYZE_SESSION="$crashed"
-                ANALYZE_BOOT=$(session_id_to_boot "$crashed")
-            else
-                echo "No crashed session found. Use --current for live analysis or --session <id>." >&2
-                continue
-            fi
-        fi
-
-        # Validate session file exists
-        session_file=""
-        if [ -n "$ANALYZE_SESSION" ]; then
-            session_file=$(find_session_file "$ANALYZE_SESSION" 2>/dev/null) || session_file=""
-        fi
-        if [ -z "$session_file" ] && [ -n "$ANALYZE_BOOT" ]; then
-            session_file=$(find_session_file "$ANALYZE_BOOT" 2>/dev/null) || session_file=""
-        fi
-        if [ -z "$session_file" ]; then
-            echo "Warning: no session marker found — using all available logs." >&2
-        fi
-
-        FREEZE_TS=$(find_freeze_time "${ANALYZE_SESSION:-}")
-        # Fallback: when pre-crash logs are purged, use session marker detected_at
-        if [ -z "$FREEZE_TS" ] || [ "$FREEZE_TS" -eq 0 ]; then
-            if [ -n "$session_file" ] && [ -f "$session_file" ]; then
-                detected_fallback=$(grep -o '"detected_at": *"[^"]*"' "$session_file" 2>/dev/null | head -1 | cut -d'"' -f4)
-                if [ -n "$detected_fallback" ]; then
-                    FREEZE_TS=$(date -d "$detected_fallback" +%s 2>/dev/null || echo 0)
-                    [ "$FREEZE_TS" -ne 0 ] || echo "Warning: pre-crash data purged — using detection time." >&2
-                fi
-            fi
-            if [ -z "$FREEZE_TS" ] || [ "$FREEZE_TS" -eq 0 ]; then
-                echo "No heartbeat logs found. Ensure collectors are running." >&2
-                continue
-            fi
-        fi
-
-        REPORT_FILE="${OUTPUT_FILE:-$FD_REPORTS/report_$(ts_dt).txt}"
-        generate_report "$FREEZE_TS" "$REPORT_FILE"
-
-        echo ""
-        cat "$REPORT_FILE"
-
-        # Reset state for next iteration
-        ANALYZE_BOOT=""
-        ANALYZE_CURRENT=false
-        GPU_ONLY=false
-        MEMORY_ONLY=false
-        QUICK_MODE=false
-        OUTPUT_FILE=""
-
-        echo ""
-        read -r -p "Press Enter to continue..."
-    done
-else
-    # ---- Non-interactive (CLI args) ----
-
-    if [ -n "$ANALYZE_SESSION" ]; then
-        ANALYZE_BOOT=$(session_id_to_boot "$ANALYZE_SESSION")
-    elif [ "$ANALYZE_CURRENT" = true ]; then
-        ANALYZE_BOOT="$CURRENT_BOOT"
-    elif [ -z "$ANALYZE_BOOT" ]; then
-        crashed=$(check_crashed_sessions)
-        if [ -n "$crashed" ]; then
-            ANALYZE_SESSION="$crashed"
-            ANALYZE_BOOT=$(session_id_to_boot "$crashed")
-        else
-            echo "No crashed session found. Use --current for live analysis or --session <id>." >&2
-            exit 1
-        fi
+    if [ "$HAD_ARGS" = false ] || [ "$INTERACTIVE_MODE" = true ]; then
+        INTERACTIVE_MODE=true
+        interactive_loop
+    else
+        run_analysis || exit 1
     fi
+}
 
-    # Validate session file exists (try both formats)
-    session_file=""
-    if [ -n "$ANALYZE_SESSION" ]; then
-        session_file=$(find_session_file "$ANALYZE_SESSION" 2>/dev/null) || session_file=""
-    fi
-    if [ -z "$session_file" ] && [ -n "$ANALYZE_BOOT" ]; then
-        session_file=$(find_session_file "$ANALYZE_BOOT" 2>/dev/null) || session_file=""
-    fi
-    if [ -z "$session_file" ]; then
-        echo "Warning: no session marker found — using all available logs." >&2
-    fi
-
-    FREEZE_TS=$(find_freeze_time "${ANALYZE_SESSION:-}")
-    # Fallback: when pre-crash logs are purged, use session marker detected_at
-    if [ -z "$FREEZE_TS" ] || [ "$FREEZE_TS" -eq 0 ]; then
-        if [ -n "$session_file" ] && [ -f "$session_file" ]; then
-            detected_fallback2=$(grep -o '"detected_at": *"[^"]*"' "$session_file" 2>/dev/null | head -1 | cut -d'"' -f4)
-            if [ -n "$detected_fallback2" ]; then
-                FREEZE_TS=$(date -d "$detected_fallback2" +%s 2>/dev/null || echo 0)
-                [ "$FREEZE_TS" -ne 0 ] || echo "Warning: pre-crash data purged — using detection time." >&2
-            fi
-        fi
-        if [ -z "$FREEZE_TS" ] || [ "$FREEZE_TS" -eq 0 ]; then
-            echo "No heartbeat logs found. Ensure collectors are running." >&2
-            exit 1
-        fi
-    fi
-
-    REPORT_FILE="${OUTPUT_FILE:-$FD_REPORTS/report_$(ts_dt).txt}"
-    generate_report "$FREEZE_TS" "$REPORT_FILE"
-
-    echo ""
-    cat "$REPORT_FILE"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
 fi

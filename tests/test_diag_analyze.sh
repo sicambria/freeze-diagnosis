@@ -7,524 +7,16 @@
 source "$(dirname "$0")/test_runner.sh"
 
 # ── Dependency loader ────────────────────────────────────────────
-# Call at the start of any test that needs lib_common or FD_LOGS.
+# Sources the REAL diag-analyze.sh (it only runs main when executed directly),
+# so every test exercises production code, not a copy.
+ANALYZE_SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/diag-analyze.sh"
 source_deps() {
-    source "$FD_LIB/lib_common.sh" 2>/dev/null || true
+    source "$ANALYZE_SCRIPT"
     CURRENT_BOOT="${CURRENT_BOOT:-test-boot-id}"
-    ANALYZE_SESSION="${ANALYZE_SESSION:-}"
-    ANALYZE_BOOT="${ANALYZE_BOOT:-}"
-    ANALYZE_CURRENT="${ANALYZE_CURRENT:-false}"
-}
-
-# ── Score globals (matching diag-analyze.sh) ─────────────────────
-SCORE_GPU=0
-SCORE_OOM=0
-SCORE_NVME=0
-SCORE_MEM=0
-SCORE_THERMAL=0
-SCORE_LEAK=0
-SCORE_KERNEL=0
-GPU_POWER_ANOMALY=0
-PROCESS_TRIGGER=""
-GPU_EVIDENCE=""
-OOM_EVIDENCE=""
-NVME_EVIDENCE=""
-KERNEL_EVIDENCE=""
-PSTORE_INFO=""
-CPU_FREQ_INFO=""
-CONTEXT_INFO=""
-GPU_ONLY=false
-MEMORY_ONLY=false
-QUICK_MODE=false
-INTERACTIVE_MODE=false
-OUTPUT_FILE=""
-
-KERNEL_FAULT_PATTERN='BUG:|Oops|general protection|soft lockup|hung task|double fault|stack guard|invalid opcode|machine check|mce:.*(error|bank)|page fault.*kernel|RIP: 0010'
-
-# ── Pure functions from diag-analyze.sh ──────────────────────────
-severity_label() {
-    case "$1" in
-        4) echo "HIGH" ;;
-        3) echo "MEDIUM" ;;
-        2) echo "LOW" ;;
-        *) echo "NONE" ;;
-    esac
-}
-
-severity_blocks() {
-    case "$1" in
-        4) echo -e "\e[31m████\e[0m" ;;
-        3) echo -e "\e[33m███ \e[0m" ;;
-        2) echo -e "\e[32m██  \e[0m" ;;
-        *) echo "█   " ;;
-    esac
-}
-
-find_freeze_time() {
-    local session_id="${1:-}"
-    local pattern="$FD_LOGS/heartbeat_*_*.log"
-    local last_ts=0
-    if [ -n "$session_id" ] && [[ "$session_id" =~ _([0-9]+)$ ]]; then
-        local session_start="${BASH_REMATCH[1]}"
-        local cutoff=$((session_start + 600))
-        local sf
-        sf=$(find_session_file "$session_id" 2>/dev/null) || sf=""
-        if [ -n "$sf" ] && [ -f "$sf" ]; then
-            local detected
-            detected=$(grep -o '"detected_at": *"[^"]*"' "$sf" 2>/dev/null | head -1 | cut -d'"' -f4)
-            if [ -n "$detected" ]; then
-                local detected_epoch
-                detected_epoch=$(date -d "$detected" +%s 2>/dev/null || echo 0)
-                if [ "$detected_epoch" -gt 0 ]; then
-                    cutoff=$detected_epoch
-                fi
-            fi
-        fi
-        local candidates
-        candidates=$(find "$FD_LOGS" -maxdepth 1 -name 'heartbeat_*.log' \
-            -newermt "@$((session_start - 700))" \
-            ! -newermt "@$((cutoff + 120))" 2>/dev/null)
-        local f
-        for f in $candidates; do
-            [ -f "$f" ] || continue
-            local prev_ts=0
-            local gap_hit=false
-            while IFS= read -r line; do
-                [[ "$line" =~ ^([0-9]+) ]] || continue
-                local ts=${BASH_REMATCH[1]}
-                [ "$ts" -lt "$session_start" ] 2>/dev/null && { prev_ts=$ts; continue; }
-                [ "$ts" -gt "$cutoff" ] 2>/dev/null && break
-                if [ "$prev_ts" -gt 0 ] && [ $((ts - prev_ts)) -gt 3 ] 2>/dev/null; then
-                    [ "$prev_ts" -gt "$last_ts" ] && last_ts=$prev_ts
-                    gap_hit=true
-                fi
-                prev_ts=$ts
-            done < "$f"
-            if [ "$gap_hit" = false ] && [ "$prev_ts" -gt "$last_ts" ] 2>/dev/null; then
-                last_ts=$prev_ts
-            fi
-        done
-        if [ "$last_ts" -gt 0 ] && [ $((cutoff - last_ts)) -lt 30 ] 2>/dev/null; then
-            last_ts=0
-        fi
-        echo "$last_ts"
-        return
-    fi
-    local newest
-    newest=$(ls -1 "$FD_LOGS"/heartbeat_*.log 2>/dev/null | sort | tail -1)
-    if [ -n "$newest" ]; then
-        local tail_line
-        tail_line=$(tail -1 "$newest" 2>/dev/null)
-        [[ "$tail_line" =~ ^([0-9]+) ]] && last_ts=${BASH_REMATCH[1]}
-    fi
-    echo "$last_ts"
-}
-
-grep_logs() {
-    local pattern="$1" maxage_min="${2:-2880}"
-    find "$FD_LOGS" -maxdepth 1 -name '*_????????_??????.log' \
-        -mmin "-${maxage_min}" -print0 2>/dev/null | \
-        xargs -0 -r grep -ahiE "$pattern" 2>/dev/null || true
-}
-
-grep_dmesg() {
-    local pattern="$1"
-    grep_logs "^D: .*($pattern)"
-}
-
-recent_stream_files() {
-    local stream="$1" maxage_min="${2:-1440}"
-    find "$FD_LOGS" -maxdepth 1 -name "${stream}_????????_??????.log" \
-        -mmin "-${maxage_min}" -printf '%T@ %p\n' 2>/dev/null | \
-        sort -rn | head -20 | awk '{print $2}'
-}
-
-journalctl_k() { :; }
-
-journalctl_since_window() {
-    local freeze_ts="$1" margin_sec="${2:-300}"
-    local start_epoch=$((freeze_ts - margin_sec))
-    date -d "@$start_epoch" '+%Y-%m-%d %H:%M' 2>/dev/null || echo "1 hour ago"
-}
-
-check_same_boot_crashes() {
-    local boot_id="$1"
-    local current_session="$2"
-    local crash_count=0
-    local sessions_list=""
-    local cur_start=""
-    if [ -n "$current_session" ]; then
-        local cur_sf
-        cur_sf=$(find_session_file "$current_session" 2>/dev/null) || cur_sf=""
-        if [ -n "$cur_sf" ]; then
-            cur_start=$(grep -o '"started_at": *"[^"]*"' "$cur_sf" 2>/dev/null | head -1 | cut -d'"' -f4)
-        fi
-    fi
-    for f in "$FD_LOGS/sessions/"*.session; do
-        [ -f "$f" ] || continue
-        [ -L "$f" ] && continue
-        local fname bid st
-        fname=$(basename "$f" .session)
-        bid=$(grep -o '"boot_id": *"[^"]*"' "$f" 2>/dev/null | head -1 | cut -d'"' -f4)
-        st=$(grep -o '"status": *"[^"]*"' "$f" 2>/dev/null | head -1 | cut -d'"' -f4)
-        if [ "$bid" = "$boot_id" ] && [ "$st" = "crashed" ] && [ "$fname" != "$current_session" ]; then
-            local f_start
-            f_start=$(grep -o '"started_at": *"[^"]*"' "$f" 2>/dev/null | head -1 | cut -d'"' -f4)
-            if [ -z "$cur_start" ] || [ -z "$f_start" ] || [[ "$f_start" < "$cur_start" ]]; then
-                crash_count=$((crash_count + 1))
-                local detected
-                detected=$(grep -o '"detected_at": *"[^"]*"' "$f" 2>/dev/null | head -1 | cut -d'"' -f4)
-                [ -n "$detected" ] && sessions_list+="    $detected  $fname"$'\n'
-            fi
-        fi
-    done
-    if [ "$crash_count" -gt 0 ]; then
-        echo "$crash_count|$sessions_list"
-    fi
-}
-
-# ── analyze_* functions ──────────────────────────────────────────
-analyze_gpu() {
-    local freeze_ts="$1"
-    local matches
-    matches=$(grep_dmesg "amdgpu.*ring.*timeout|amdgpu.*fence.*timeout|amdgpu.*GPU fault|amdgpu.*guilty|amdgpu.*reset|drm.*atomic.*check.*fail|drm.*timed out")
-    local count
-    count=$(echo "$matches" | grep -c . 2>/dev/null || true)
-    count=${count:-0}
-    if [ "$count" -eq 0 ]; then
-        local jmatches jsince
-        jsince=$(journalctl_since_window "$freeze_ts" 600)
-        jmatches=$(journalctl_k "amdgpu.*ring.*timeout|amdgpu.*fence.*timeout|amdgpu.*GPU fault|amdgpu.*guilty|amdgpu.*reset|drm.*atomic.*check.*fail|drm.*timed out|gpu_recovery" "$jsince")
-        local jcount
-        jcount=$(echo "$jmatches" | grep -c . 2>/dev/null || true)
-        jcount=${jcount:-0}
-        if [ "$jcount" -gt 0 ]; then
-            matches="$jmatches"
-            count=$jcount
-        fi
-    fi
-    if [ "$count" -gt 2 ]; then
-        SCORE_GPU=4
-    elif [ "$count" -gt 0 ]; then
-        SCORE_GPU=3
-    fi
-    analyze_gpu_power_anomaly "$freeze_ts"
-    GPU_EVIDENCE="$matches"
-}
-
-analyze_gpu_power_anomaly() {
-    local freeze_ts="$1"
-    local window=120
-    local anomaly_found=false
-    local highest_ratio=0
-    for f in $(recent_stream_files gpu); do
-        [ -f "$f" ] || continue
-        while IFS='|' read -ra fields; do
-            local ts=${fields[0]}
-            [ -z "$ts" ] && continue
-            (( freeze_ts - ts <= window )) 2>/dev/null || continue
-            local busy=0 power=0 field
-            for field in "${fields[@]}"; do
-                case "$field" in
-                    busy=*) busy=${field#busy=} ;;
-                    power=*) power=${field#power=} ;;
-                esac
-            done
-            if [ -n "$busy" ] && [ -n "$power" ] && [ "$busy" -gt 0 ] 2>/dev/null && command -v bc &>/dev/null; then
-                local ratio
-                ratio=$(echo "scale=2; $power / $busy" | bc 2>/dev/null || true)
-                if [ -n "$ratio" ]; then
-                    local cmp_high cmp_thresh
-                    cmp_high=$(echo "$ratio > $highest_ratio" | bc 2>/dev/null || true)
-                    cmp_thresh=$(echo "$ratio > 4.0" | bc 2>/dev/null || true)
-                    if [ "$cmp_high" = 1 ]; then highest_ratio=$ratio; fi
-                    if [ "$cmp_thresh" = 1 ]; then anomaly_found=true; fi
-                fi
-            fi
-        done < "$f"
-    done
-    if [ "$anomaly_found" = true ]; then
-        GPU_POWER_ANOMALY=$highest_ratio
-        if [ "$SCORE_GPU" -lt 3 ]; then
-            SCORE_GPU=3
-        fi
-    fi
-}
-
-analyze_oom() {
-    local freeze_ts="$1"
-    local matches
-    matches=$(grep_dmesg "Out of memory|invoked oom-killer|Killed process")
-    local count
-    count=$(echo "$matches" | grep -c . 2>/dev/null || true)
-    count=${count:-0}
-    if [ "$count" -gt 0 ]; then
-        SCORE_OOM=4
-    fi
-    OOM_EVIDENCE="$matches"
-}
-
-analyze_nvme() {
-    local freeze_ts="$1"
-    local matches
-    matches=$(grep_dmesg "nvme.*I/O error|nvme.*abort|nvme.*timeout|nvme.*\bfault|nvme.*controller (down|reset)")
-    local count
-    count=$(echo "$matches" | grep -c . 2>/dev/null || true)
-    count=${count:-0}
-    if [ "$count" -gt 0 ]; then
-        SCORE_NVME=3
-    fi
-    NVME_EVIDENCE="$matches"
-}
-
-analyze_memory_pressure() {
-    local freeze_ts="$1"
-    local evidence=""
-    for f in $(recent_stream_files fast); do
-        [ -f "$f" ] || continue
-        while IFS='|' read -ra fields; do
-            local ts=${fields[0]}
-            [ -z "$ts" ] && continue
-            (( freeze_ts - ts <= 300 )) 2>/dev/null || continue
-            local psimf=0 swapf=0 oomd=0 field
-            for field in "${fields[@]}"; do
-                case "$field" in
-                    psimf=*) psimf=${field#psimf=} ;;
-                    swapf=*) swapf=${field#swapf=} ;;
-                    oomd=*)  oomd=${field#oomd=} ;;
-                esac
-            done
-            if [ -n "$psimf" ] && (( ${psimf%.*} > 80 )) 2>/dev/null; then
-                evidence+="psi_mem_full=$psimf at ts=$ts"$'\n'
-            fi
-            if [ -n "$swapf" ] && (( ${swapf%.*} < 100 )) 2>/dev/null; then
-                evidence+="swap_free_mb=$swapf at ts=$ts"$'\n'
-            fi
-        done < "$f"
-    done
-    if [ -n "$evidence" ]; then
-        SCORE_MEM=3
-    fi
-}
-
-analyze_thermal() {
-    local freeze_ts="$1"
-    local max_gpu=0
-    for f in $(recent_stream_files fast); do
-        [ -f "$f" ] || continue
-        while IFS='|' read -ra fields; do
-            local ts=${fields[0]}
-            (( freeze_ts - ts <= 300 )) 2>/dev/null || continue
-            local gtemp=0 ctemp=0 field
-            for field in "${fields[@]}"; do
-                case "$field" in
-                    gtemp=*) gtemp=${field#gtemp=} ;;
-                    ctemp=*) ctemp=${field#ctemp=} ;;
-                esac
-            done
-            local gint=${gtemp%.*}
-            if [ "$gint" -gt "$max_gpu" ] 2>/dev/null; then
-                max_gpu=$gint
-            fi
-        done < "$f"
-    done
-    if [ "$max_gpu" -gt 95 ] 2>/dev/null; then SCORE_THERMAL=3; fi
-}
-
-analyze_process_triggers() {
-    local freeze_ts="$1"
-    local window=120
-    local evidence=""
-    local -A early_pids late_pids late_names
-    local early_seen=false
-    local xorg_early_rss=0 xorg_late_rss=0
-    for f in $(recent_stream_files fast); do
-        [ -f "$f" ] || continue
-        while IFS='|' read -ra fields; do
-            local ts=${fields[0]}
-            [ -z "$ts" ] && continue
-            local age=$((freeze_ts - ts))
-            (( age <= window )) 2>/dev/null || continue
-            local top3_field="" xpss_val=""
-            for field in "${fields[@]}"; do
-                case "$field" in
-                    xpss=*) xpss_val=${field#xpss=} ;;
-                    top3=*) top3_field=${field#top3=} ;;
-                esac
-            done
-            if [ "$age" -gt $((window / 2)) ] && [ "$early_seen" = false ]; then
-                early_seen=true
-                [ -n "$xpss_val" ] && xorg_early_rss=$xpss_val
-                if [ -n "$top3_field" ]; then
-                    IFS=';' read -ra procs <<< "$top3_field"
-                    for proc in "${procs[@]}"; do
-                        [ -z "$proc" ] && continue
-                        local pid="${proc%%,*}"
-                        [ -n "$pid" ] && early_pids["$pid"]=1
-                    done
-                fi
-            elif [ "$age" -le $((window / 2)) ]; then
-                [ -n "$xpss_val" ] && [ "$xpss_val" -gt "$xorg_late_rss" ] && xorg_late_rss=$xpss_val
-                if [ -n "$top3_field" ]; then
-                    IFS=';' read -ra procs <<< "$top3_field"
-                    for proc in "${procs[@]}"; do
-                        [ -z "$proc" ] && continue
-                        local pid="${proc%%,*}"
-                        local pname="${proc#*,}"
-                        pname="${pname%%,*}"
-                        [ -n "$pid" ] && late_pids["$pid"]=1
-                        [ -n "$pid" ] && [ -n "$pname" ] && late_names["$pid"]="$pname"
-                    done
-                fi
-            fi
-        done < "$f"
-    done
-    local new_procs=""
-    for pid in "${!late_pids[@]}"; do
-        [ -n "$pid" ] || continue
-        if [ -z "${early_pids[$pid]:-}" ]; then
-            local pname="${late_names[$pid]:-$pid}"
-            [ -n "$new_procs" ] && new_procs+=", "
-            new_procs+="$pname(pid=$pid)"
-        fi
-    done
-    if [ -n "$new_procs" ]; then
-        evidence+="  Processes newly at top-3 RSS in last 60s: $new_procs"$'\n'
-    fi
-    if [ "$xorg_early_rss" -gt 0 ] && [ "$xorg_late_rss" -gt 0 ]; then
-        local xorg_delta=$((xorg_late_rss - xorg_early_rss))
-        if [ "$xorg_delta" -gt 20000 ]; then
-            evidence+="  Xorg RSS jumped ${xorg_delta}KB in last 60s ($xorg_early_rss -> $xorg_late_rss)"$'\n'
-        fi
-    fi
-    local -A watchdog_rss_early watchdog_rss_late watchdog_pname
-    for f in $(recent_stream_files watchdog); do
-        [ -f "$f" ] || continue
-        while IFS='|' read -ra fields; do
-            local ts=${fields[0]}
-            [ -z "$ts" ] && continue
-            local age=$((freeze_ts - ts))
-            (( age <= 300 )) 2>/dev/null || continue
-            local wpid="" wrss="" wname="" field
-            for field in "${fields[@]}"; do
-                case "$field" in
-                    pid=*) wpid=${field#pid=} ;;
-                    rss=*) wrss=${field#rss=} ;;
-                    target=*) wname=${field#target=} ;;
-                esac
-            done
-            [ -z "$wpid" ] && continue
-            if [ "$age" -gt 150 ] && [ -z "${watchdog_rss_early[$wpid]:-}" ]; then
-                watchdog_rss_early["$wpid"]=$wrss
-                watchdog_pname["$wpid"]=$wname
-            elif [ "$age" -le 150 ]; then
-                watchdog_rss_late["$wpid"]=$wrss
-                watchdog_pname["$wpid"]=$wname
-            fi
-        done < "$f"
-    done
-    local leak_procs=""
-    for pid in "${!watchdog_rss_late[@]}"; do
-        [ -n "$pid" ] || continue
-        local early=${watchdog_rss_early[$pid]:-0}
-        local late=${watchdog_rss_late[$pid]:-0}
-        local e_int=${early%.*} l_int=${late%.*}
-        if [ "$early" != "0" ] && [ "$late" != "0" ] && [ "$e_int" -gt 0 ] && [ "$l_int" -gt 0 ]; then
-            local delta=$((l_int - e_int))
-            if [ "$delta" -gt 20 ]; then
-                local pname="${watchdog_pname[$pid]:-pid=$pid}"
-                [ -n "$leak_procs" ] && leak_procs+=", "
-                leak_procs+="${pname}(+${delta}MB RSS)"
-            fi
-        fi
-    done
-    if [ -n "$leak_procs" ]; then
-        evidence+="  RSS growth >20MB: $leak_procs"$'\n'
-    fi
-    PROCESS_TRIGGER="$evidence"
-    return 0
-}
-
-analyze_leak() {
-    local freeze_ts="$1"
-    if [ -n "$PROCESS_TRIGGER" ]; then
-        if echo "$PROCESS_TRIGGER" | grep -q "RSS growth >20MB"; then
-            SCORE_LEAK=3
-        fi
-    fi
-}
-
-analyze_kernel_faults() {
-    local freeze_ts="$1"
-    local matches jmatches
-    matches=$(grep_dmesg "$KERNEL_FAULT_PATTERN" | grep -vi 'MCE: In-kernel' || true)
-    if [ -n "${ANALYZE_SESSION:-}" ] && sudo -n true 2>/dev/null; then
-        jmatches=$(sudo -n journalctl -b -1 -o short-precise --no-pager 2>/dev/null | \
-            grep -aiE "$KERNEL_FAULT_PATTERN" | grep -vi 'MCE: In-kernel' | head -40 || true)
-        if [ -n "$jmatches" ]; then
-            matches+="${matches:+$'\n'}[journal -b -1]"$'\n'"$jmatches"
-        fi
-    fi
-    if echo "$matches" | grep -qiE 'general protection|Oops|BUG:|double fault|machine check'; then
-        SCORE_KERNEL=4
-    elif echo "$matches" | grep -qiE 'soft lockup|hung task|invalid opcode'; then
-        SCORE_KERNEL=3
-    fi
-    KERNEL_EVIDENCE="$matches"
-}
-
-analyze_pstore() {
-    local freeze_ts="$1" info="" d mt
-    for d in /var/lib/systemd/pstore/* /sys/fs/pstore/*; do
-        [ -e "$d" ] || continue
-        mt=$(stat -c %Y "$d" 2>/dev/null) || continue
-        if [ "$mt" -ge $((freeze_ts - 3600)) ] && [ "$mt" -le $((freeze_ts + 86400)) ]; then
-            info+="  $(date -d "@$mt" '+%F %T' 2>/dev/null)  $d"$'\n'
-        fi
-    done
-    PSTORE_INFO="$info"
-    if [ -n "$info" ] && [ "$SCORE_KERNEL" -lt 3 ]; then
-        SCORE_KERNEL=3
-    fi
-}
-
-analyze_cpu_freq() {
-    local freeze_ts="$1" window=120
-    local n=0 max_seen=0 boost_last="?" taint_last="?" nhi_max=0 f
-    for f in $(recent_stream_files cpu); do
-        while IFS='|' read -ra fields; do
-            local ts=${fields[0]}
-            [[ "$ts" =~ ^[0-9]+$ ]] || continue
-            (( freeze_ts - ts <= window && freeze_ts - ts >= 0 )) 2>/dev/null || continue
-            local field
-            for field in "${fields[@]}"; do
-                case "$field" in
-                    fmax=*)  local v=${field#fmax=}
-                             [ "$v" -gt "$max_seen" ] 2>/dev/null && max_seen=$v ;;
-                    nhi=*)   local h=${field#nhi=}
-                             [ "$h" -gt "$nhi_max" ] 2>/dev/null && nhi_max=$h ;;
-                    boost=*) boost_last=${field#boost=} ;;
-                    taint=*) taint_last=${field#taint=} ;;
-                esac
-            done
-            n=$((n + 1))
-        done < "$f"
-    done
-    if [ "$n" -gt 0 ]; then
-        CPU_FREQ_INFO="  samples=$n in last ${window}s | peak core freq ${max_seen}MHz | max cores >90% fmax: $nhi_max | boost=$boost_last | tainted=$taint_last"
-    fi
-}
-
-load_context() {
-    local id="${ANALYZE_SESSION:-}" ctx=""
-    [ -n "$id" ] && ctx="$FD_LOGS/context_${id}.log"
-    if [ ! -f "$ctx" ]; then
-        ctx=$(ls -1t "$FD_LOGS"/context_*.log 2>/dev/null | head -1 || true)
-    fi
-    if [ -n "$ctx" ] && [ -f "$ctx" ]; then
-        CONTEXT_INFO=$(grep -aE '^(Linux|cmdline|bios_version|bios_date|microcode|boost|governor|tainted|amd_pstate)' "$ctx" 2>/dev/null | sed 's/^/  /' || true)
-    fi
-    return 0
+    ANALYZE_SESSION=""
+    ANALYZE_BOOT=""
+    ANALYZE_CURRENT=false
+    reset_analysis_state
 }
 
 # ── Mock log helpers ─────────────────────────────────────────────
@@ -607,24 +99,28 @@ reset_scores() {
 # ═══════════════════════════════════════════════════════════════════
 test_severity_label_high() {
     test_start "severity_label 4 returns HIGH"
+    source_deps
     assert_eq "HIGH" "$(severity_label 4)"
     test_end
 }
 
 test_severity_label_medium() {
     test_start "severity_label 3 returns MEDIUM"
+    source_deps
     assert_eq "MEDIUM" "$(severity_label 3)"
     test_end
 }
 
 test_severity_label_low() {
     test_start "severity_label 2 returns LOW"
+    source_deps
     assert_eq "LOW" "$(severity_label 2)"
     test_end
 }
 
 test_severity_label_none() {
     test_start "severity_label 0/1/else returns NONE"
+    source_deps
     assert_eq "NONE" "$(severity_label 0)" || { test_end; return 1; }
     assert_eq "NONE" "$(severity_label 1)" || { test_end; return 1; }
     assert_eq "NONE" "$(severity_label 5)" || { test_end; return 1; }
@@ -638,6 +134,7 @@ test_severity_label_none() {
 # ═══════════════════════════════════════════════════════════════════
 test_severity_blocks_high() {
     test_start "severity_blocks 4 returns red blocks"
+    source_deps
     local expected expected_raw
     expected=$(echo -e "\e[31m████\e[0m")
     assert_eq "$expected" "$(severity_blocks 4)"
@@ -646,6 +143,7 @@ test_severity_blocks_high() {
 
 test_severity_blocks_medium() {
     test_start "severity_blocks 3 returns yellow blocks"
+    source_deps
     local expected
     expected=$(echo -e "\e[33m███ \e[0m")
     assert_eq "$expected" "$(severity_blocks 3)"
@@ -654,6 +152,7 @@ test_severity_blocks_medium() {
 
 test_severity_blocks_low() {
     test_start "severity_blocks 2 returns green blocks"
+    source_deps
     local expected
     expected=$(echo -e "\e[32m██  \e[0m")
     assert_eq "$expected" "$(severity_blocks 2)"
@@ -662,6 +161,7 @@ test_severity_blocks_low() {
 
 test_severity_blocks_none() {
     test_start "severity_blocks else returns gray block"
+    source_deps
     assert_eq "█   " "$(severity_blocks 0)" || { test_end; return 1; }
     assert_eq "█   " "$(severity_blocks 1)" || { test_end; return 1; }
     assert_eq "█   " "$(severity_blocks 5)"
@@ -706,6 +206,7 @@ test_session_id_to_boot_empty() {
 # ═══════════════════════════════════════════════════════════════════
 test_journalctl_since_window_default_margin() {
     test_start "journalctl_since_window with default 300s margin"
+    source_deps
     local result
     result=$(journalctl_since_window 1000000)
     assert_not_empty "$result" "should return a date string" || { test_end; return 1; }
@@ -716,6 +217,7 @@ test_journalctl_since_window_default_margin() {
 
 test_journalctl_since_window_custom_margin() {
     test_start "journalctl_since_window with custom 600s margin"
+    source_deps
     local freeze_ts=1000000
     local expected_epoch=$((freeze_ts - 600))
     local expected
@@ -728,6 +230,7 @@ test_journalctl_since_window_custom_margin() {
 
 test_journalctl_since_window_large_margin() {
     test_start "journalctl_since_window with large margin"
+    source_deps
     local result
     result=$(journalctl_since_window 1000000 86400)
     assert_not_empty "$result" "should handle 24h margin"
@@ -738,29 +241,63 @@ test_journalctl_since_window_large_margin() {
 #  FIND_FREEZE_TIME
 # ═══════════════════════════════════════════════════════════════════
 test_find_freeze_time_no_session_gap() {
-    test_start "find_freeze_time detects gap >3s (with session_id)"
+    test_start "find_freeze_time uses last heartbeat despite an earlier stall"
     source_deps
     local session_start=1000000 boot="testboot"
     local sid="${boot}_${session_start}"
-    local cutoff=$((session_start + 600))
 
-    # Create a heartbeat segment with a gap
+    # A >3s stall mid-segment (I/O pressure) must NOT hide the later beats
     create_segment "heartbeat" "20250101_120000"
-    write_to_segment "heartbeat" "20250101_120000" "1000000 beat 1"
-    write_to_segment "heartbeat" "20250101_120000" "1000001 beat 2"
-    write_to_segment "heartbeat" "20250101_120000" "1000002 beat 3"
-    write_to_segment "heartbeat" "20250101_120000" "1000010 beat 4"  # gap 8s
-    write_to_segment "heartbeat" "20250101_120000" "1000011 beat 5"
-    touch_segment_mtime "heartbeat" "20250101_120000" "$((session_start - 600))"
-
-    # Create session file (status running, pid dead so it's found later)
+    write_to_segment "heartbeat" "20250101_120000" "1000000.5 HEARTBEAT 1"
+    write_to_segment "heartbeat" "20250101_120000" "1000001.5 HEARTBEAT 2"
+    write_to_segment "heartbeat" "20250101_120000" "1000010.5 HEARTBEAT 3"  # 9s stall
+    write_to_segment "heartbeat" "20250101_120000" "1000011.5 HEARTBEAT 4"
+    touch_segment_mtime "heartbeat" "20250101_120000" "$((session_start + 11))"
     create_session_file "$sid" "$boot" "running" "2024-01-01T00:00:00+00:00" 99999999
 
     local result
     result=$(find_freeze_time "$sid")
+    assert_eq "1000011" "$result" "freeze time is the last heartbeat of the session"
+    test_end
+}
 
-    # First gap is at 1000002 -> 1000010 (8s), so freeze at 1000002
-    assert_eq "1000002" "$result" "should detect gap at 1000002"
+test_find_freeze_time_excludes_recovery_session() {
+    test_start "find_freeze_time ignores heartbeats of the next session"
+    source_deps
+    local boot="testboot" start=1000000 next=1000500
+    local sid="${boot}_${start}"
+    create_segment "heartbeat" "20250101_120000"
+    write_to_segment "heartbeat" "20250101_120000" "1000100.1 HEARTBEAT 1"
+    write_to_segment "heartbeat" "20250101_120000" "1000200.1 HEARTBEAT 2"
+    # post-reboot beats written by the recovery session (same segment file)
+    write_to_segment "heartbeat" "20250101_120000" "1000510.1 HEARTBEAT 1"
+    write_to_segment "heartbeat" "20250101_120000" "1000511.1 HEARTBEAT 2"
+    touch_segment_mtime "heartbeat" "20250101_120000" "1000511"
+    create_session_file "$sid" "$boot" "running" "2024-01-01T00:00:00+00:00" 99999999
+    create_session_file "${boot}_${next}" "$boot" "running" "2024-01-01T00:08:00+00:00" $$
+
+    local result
+    result=$(find_freeze_time "$sid")
+    assert_eq "1000200" "$result" "post-reboot heartbeats must not count"
+    test_end
+}
+
+test_find_freeze_time_detected_at_bounds() {
+    test_start "find_freeze_time bounds by detected_at"
+    source_deps
+    local boot="testboot" start=1000000
+    local sid="${boot}_${start}"
+    local detected_epoch=1000300
+    create_segment "heartbeat" "20250101_120000"
+    write_to_segment "heartbeat" "20250101_120000" "1000100 HEARTBEAT 1"
+    write_to_segment "heartbeat" "20250101_120000" "1000250 HEARTBEAT 2"
+    write_to_segment "heartbeat" "20250101_120000" "1000400 HEARTBEAT 3"
+    touch_segment_mtime "heartbeat" "20250101_120000" "1000400"
+    create_crashed_session_file "$sid" "$boot" "2024-01-01T00:00:00+00:00" "$(date -d "@$detected_epoch" --iso-8601=seconds)"
+
+    local result
+    result=$(find_freeze_time "$sid")
+    assert_eq "1000250" "$result"
     test_end
 }
 
@@ -774,26 +311,23 @@ test_find_freeze_time_no_session_no_gap() {
     write_to_segment "heartbeat" "20250101_120000" "1000001 beat 1"
     write_to_segment "heartbeat" "20250101_120000" "1000002 beat 2"
     write_to_segment "heartbeat" "20250101_120000" "1000003 beat 3"
-    touch_segment_mtime "heartbeat" "20250101_120000" "$((session_start - 600))"
+    touch_segment_mtime "heartbeat" "20250101_120000" "$((session_start + 3))"
     create_session_file "$sid" "$boot" "running" "2024-01-01T00:00:00+00:00" 99999999
 
     local result
     result=$(find_freeze_time "$sid")
-    # No gaps, last ts in range is 1000003
     assert_eq "1000003" "$result"
     test_end
 }
 
-test_find_freeze_time_too_close_to_cutoff() {
-    test_start "find_freeze_time returns 0 when last_ts within 30s of cutoff"
+test_find_freeze_time_no_detected_at_long_session() {
+    test_start "find_freeze_time works for a long session without detected_at"
     source_deps
     local session_start=1000000000 boot="testboot"
     local sid="${boot}_${session_start}"
-    local cutoff=$((session_start + 600))
 
-    # Create a minimal session marker WITHOUT detected_at (uses default cutoff)
     mkdir -p "$FD_LOGS/sessions"
-    cat > "$FD_LOGS/sessions/${sid}.session" <<EOF
+    cat > "$FD_LOGS/sessions/${sid}.session" <<SESSEOF
 {
   "boot_id": "$boot",
   "session_id": "$sid",
@@ -801,17 +335,16 @@ test_find_freeze_time_too_close_to_cutoff() {
   "status": "running",
   "pid": 99999999
 }
-EOF
-
-    # last_ts = cutoff - 10 = within 30s of default cutoff → should return 0
-    local last_ts=$((cutoff - 10))
+SESSEOF
+    # Session ran for 5 hours; the last heartbeat is far past start+600
+    local last_ts=$((session_start + 18000))
     create_segment "heartbeat" "20250101_120000"
-    write_to_segment "heartbeat" "20250101_120000" "${last_ts} last_heartbeat"
-    touch_segment_mtime "heartbeat" "20250101_120000" "$session_start"
+    write_to_segment "heartbeat" "20250101_120000" "${last_ts}.2 HEARTBEAT 9"
+    touch_segment_mtime "heartbeat" "20250101_120000" "$last_ts"
 
     local result
     result=$(find_freeze_time "$sid")
-    assert_eq "0" "$result" "should return 0 when within 30s of cutoff"
+    assert_eq "$last_ts" "$result" "no upper cutoff without detected_at/next session"
     test_end
 }
 
@@ -847,7 +380,7 @@ test_grep_logs_finds_pattern() {
     write_to_segment "dmesg" "20250101_120000" "D: [timestamp] amdgpu ring timeout"
     write_to_segment "fast" "20250101_120000" "normal log line"
     local result
-    result=$(grep_logs "amdgpu" 1440)
+    result=$(grep_logs "amdgpu")
     assert_contains "$result" "amdgpu" "should find amdgpu line" || { test_end; return 1; }
     assert_not_contains "$result" "normal" "should not match non-dmesg" || { test_end; return 1; }
     local dmesg_result
@@ -861,7 +394,7 @@ test_grep_logs_no_match() {
     source_deps
     write_to_segment "dmesg" "20250101_120000" "D: some log"
     local result
-    result=$(grep_logs "NONEXISTENT_PATTERN_ZZZ" 1440)
+    result=$(grep_logs "NONEXISTENT_PATTERN_ZZZ")
     assert_empty "$result"
     test_end
 }
@@ -870,7 +403,7 @@ test_grep_logs_no_files() {
     test_start "grep_logs returns empty when no segment files exist"
     source_deps
     local result
-    result=$(grep_logs "anything" 1440)
+    result=$(grep_logs "anything")
     assert_empty "$result"
     test_end
 }
@@ -893,27 +426,22 @@ test_grep_dmesg_multiple_matches() {
 #  RECENT_STREAM_FILES
 # ═══════════════════════════════════════════════════════════════════
 test_recent_stream_files_returns_sorted() {
-    test_start "recent_stream_files returns files sorted by mtime newest first"
+    test_start "recent_stream_files returns files oldest first"
     source_deps
     write_to_segment "gpu" "20250101_100000" "old data"
     write_to_segment "gpu" "20250101_120000" "middle data"
     write_to_segment "gpu" "20250101_140000" "new data"
-    # Set relative mtimes (all within 1440 min window)
-    touch -d "3 hours ago" "$FD_LOGS/gpu_20250101_100000.log"
-    touch -d "2 hours ago" "$FD_LOGS/gpu_20250101_120000.log"
-    touch -d "1 hour ago"  "$FD_LOGS/gpu_20250101_140000.log"
+    local now
+    now=$(date +%s)
+    touch -d "@$((now - 900))" "$FD_LOGS/gpu_20250101_100000.log"
+    touch -d "@$((now - 600))" "$FD_LOGS/gpu_20250101_120000.log"
+    touch -d "@$((now - 300))" "$FD_LOGS/gpu_20250101_140000.log"
 
     local result
-    result=$(recent_stream_files gpu 1440)
-    local first second
-    first=$(echo "$result" | head -1)
-    second=$(echo "$result" | sed -n '2p')
-
-    assert_contains "$first" "140000" "newest file should be first" || { test_end; return 1; }
-    assert_contains "$second" "120000" "second file should be second" || { test_end; return 1; }
-    local third
-    third=$(echo "$result" | sed -n '3p')
-    assert_contains "$third" "100000" "oldest should be last"
+    result=$(recent_stream_files gpu "$now" 1200)
+    assert_contains "$(echo "$result" | sed -n '1p')" "100000" "oldest first" || { test_end; return 1; }
+    assert_contains "$(echo "$result" | sed -n '2p')" "120000" "middle second" || { test_end; return 1; }
+    assert_contains "$(echo "$result" | sed -n '3p')" "140000" "newest last"
     test_end
 }
 
@@ -921,7 +449,7 @@ test_recent_stream_files_empty() {
     test_start "recent_stream_files returns empty for non-existent stream"
     source_deps
     local result
-    result=$(recent_stream_files "nonexistent_stream" 1440)
+    result=$(recent_stream_files "nonexistent_stream" "$(date +%s)")
     assert_empty "$result"
     test_end
 }
@@ -932,25 +460,41 @@ test_recent_stream_files_ignores_other_streams() {
     write_to_segment "gpu" "20250101_120000" "gpu data"
     write_to_segment "fast" "20250101_120000" "fast data"
     local result
-    result=$(recent_stream_files gpu 1440)
+    result=$(recent_stream_files gpu "$(date +%s)")
     assert_contains "$result" "gpu" "should include gpu files" || { test_end; return 1; }
     assert_not_contains "$result" "fast" "should exclude fast files"
     test_end
 }
 
 test_recent_stream_files_maxage_filter() {
-    test_start "recent_stream_files respects maxage filter"
+    test_start "recent_stream_files only returns segments near the freeze"
     source_deps
     write_to_segment "gpu" "20250101_100000" "very old"
     write_to_segment "gpu" "20250101_120000" "recent"
-    # One file outside the 1440 min window, one inside
-    touch -d "3000 minutes ago" "$FD_LOGS/gpu_20250101_100000.log"
-    touch -d "100 minutes ago"  "$FD_LOGS/gpu_20250101_120000.log"
+    local freeze=2000000
+    touch -d "@$((freeze - 90000))" "$FD_LOGS/gpu_20250101_100000.log"
+    touch -d "@$((freeze - 100))"  "$FD_LOGS/gpu_20250101_120000.log"
 
     local result
-    result=$(recent_stream_files gpu 1440)
-    assert_contains "$result" "120000" "recent file should appear" || { test_end; return 1; }
-    assert_not_contains "$result" "100000" "old file should be filtered"
+    result=$(recent_stream_files gpu "$freeze" 300)
+    assert_contains "$result" "120000" "segment covering the window should appear" || { test_end; return 1; }
+    assert_not_contains "$result" "100000" "segment from long before the window is filtered"
+    test_end
+}
+
+test_recent_stream_files_anchored_to_freeze_not_now() {
+    test_start "recent_stream_files for an old freeze: crash segment comes first"
+    source_deps
+    write_to_segment "gpu" "20250101_100000" "pre-crash"
+    write_to_segment "gpu" "20250105_100000" "much later"
+    local freeze=1700000000
+    touch -d "@$((freeze - 10))" "$FD_LOGS/gpu_20250101_100000.log"
+    touch -d "@$((freeze + 400000))" "$FD_LOGS/gpu_20250105_100000.log"
+
+    local result first
+    result=$(recent_stream_files gpu "$freeze" 300)
+    first=$(echo "$result" | head -1)
+    assert_contains "$first" "20250101_100000" "the crash segment comes first"
     test_end
 }
 
@@ -1053,20 +597,60 @@ test_analyze_gpu_no_evidence() {
 }
 
 test_analyze_gpu_power_anomaly_detected() {
-    test_start "analyze_gpu_power_anomaly detects high power/busy ratio"
+    test_start "analyze_gpu_power_anomaly detects sustained high power/busy ratio"
     source_deps
-    reset_scores
-    if ! command -v bc &>/dev/null; then
-        test_skip
-        return
-    fi
     local freeze_ts=1000000
-    write_to_segment "gpu" "20250101_120000" "999990|busy=10|power=50|vram=4096|temp=65"
-    write_to_segment "gpu" "20250101_120000" "999995|busy=5|power=30|vram=4096|temp=66"
+    write_to_segment "gpu" "20250101_120000" "999980|busy=5|power=40.00|vram=4096"
+    write_to_segment "gpu" "20250101_120000" "999985|busy=5|power=45.50|vram=4096"
+    write_to_segment "gpu" "20250101_120000" "999990|busy=10|power=50.00|vram=4096"
+    write_to_segment "gpu" "20250101_120000" "999995|busy=5|power=30.00|vram=4096"
+    touch_segment_mtime "gpu" "20250101_120000" "$freeze_ts"
 
     analyze_gpu_power_anomaly "$freeze_ts"
     assert_ne "0" "$GPU_POWER_ANOMALY" "power anomaly should be non-zero" || { test_end; return 1; }
+    assert_eq "9.10" "$GPU_POWER_ANOMALY" "highest ratio (45.5W / 5%)" || { test_end; return 1; }
     assert_eq 3 "$SCORE_GPU" "should elevate SCORE_GPU to 3"
+    test_end
+}
+
+test_analyze_gpu_power_anomaly_idle_apu_ignored() {
+    test_start "analyze_gpu_power_anomaly ignores an idle APU (low absolute power)"
+    source_deps
+    local freeze_ts=1000000
+    write_to_segment "gpu" "20250101_120000" "999980|busy=1|power=5.00"
+    write_to_segment "gpu" "20250101_120000" "999985|busy=1|power=5.00"
+    write_to_segment "gpu" "20250101_120000" "999990|busy=1|power=5.00"
+    write_to_segment "gpu" "20250101_120000" "999995|busy=1|power=5.00"
+    touch_segment_mtime "gpu" "20250101_120000" "$freeze_ts"
+    analyze_gpu_power_anomaly "$freeze_ts"
+    assert_eq "0" "$GPU_POWER_ANOMALY" "5W at 1% is a normal idle APU" || { test_end; return 1; }
+    assert_eq 0 "$SCORE_GPU"
+    test_end
+}
+
+test_analyze_gpu_power_anomaly_needs_sustained() {
+    test_start "analyze_gpu_power_anomaly needs consecutive samples"
+    source_deps
+    local freeze_ts=1000000
+    write_to_segment "gpu" "20250101_120000" "999980|busy=5|power=40.00"
+    write_to_segment "gpu" "20250101_120000" "999985|busy=50|power=20.00"
+    write_to_segment "gpu" "20250101_120000" "999990|busy=5|power=40.00"
+    touch_segment_mtime "gpu" "20250101_120000" "$freeze_ts"
+    analyze_gpu_power_anomaly "$freeze_ts"
+    assert_eq "0" "$GPU_POWER_ANOMALY" "two isolated spikes are not a hang signature"
+    test_end
+}
+
+test_analyze_gpu_ignores_post_freeze_samples() {
+    test_start "analyze_gpu_power_anomaly ignores samples after the freeze"
+    source_deps
+    local freeze_ts=1000000
+    write_to_segment "gpu" "20250101_120000" "1000010|busy=5|power=40.00"
+    write_to_segment "gpu" "20250101_120000" "1000020|busy=5|power=40.00"
+    write_to_segment "gpu" "20250101_120000" "1000030|busy=5|power=40.00"
+    touch_segment_mtime "gpu" "20250101_120000" "1000030"
+    analyze_gpu_power_anomaly "$freeze_ts"
+    assert_eq "0" "$GPU_POWER_ANOMALY" "post-reboot samples must not count as pre-freeze"
     test_end
 }
 
@@ -1470,195 +1054,102 @@ test_load_context_no_files() {
 #  ARGUMENT PARSING
 # ═══════════════════════════════════════════════════════════════════
 test_arg_parse_session() {
-    test_start "arg parse --session sets ANALYZE_SESSION"
-    local as="" ab="" ac=false qm=false go=false mo=false im=false of=""
-    set -- --session "test_12345"
-    while [ $# -gt 0 ]; do
-        case "$1" in
-            --session) as="$2"; shift 2 ;;
-            --boot) ab="$2"; shift 2 ;;
-            --current) ac=true; shift ;;
-            --quick) qm=true; im=false; shift ;;
-            --gpu-only) go=true; shift ;;
-            --memory-only) mo=true; shift ;;
-            --output) of="$2"; shift 2 ;;
-            --interactive) im=true; shift ;;
-            *) exit 1 ;;
-        esac
-    done
-    assert_eq "test_12345" "$as" "--session should set ANALYZE_SESSION"
+    test_start "parse_args --session sets ANALYZE_SESSION"
+    source_deps
+    parse_args --session "test_12345"
+    assert_eq "test_12345" "$ANALYZE_SESSION"
     test_end
 }
 
 test_arg_parse_boot() {
-    test_start "arg parse --boot sets ANALYZE_BOOT"
-    local as="" ab="" ac=false
-    set -- --boot "myboot"
-    while [ $# -gt 0 ]; do
-        case "$1" in
-            --session) as="$2"; shift 2 ;;
-            --boot) ab="$2"; shift 2 ;;
-            --current) ac=true; shift ;;
-            --quick|--gpu-only|--memory-only|--output|--interactive) shift ;;
-            *) exit 1 ;;
-        esac
-    done
-    assert_eq "myboot" "$ab" "--boot should set ANALYZE_BOOT"
+    test_start "parse_args --boot sets ANALYZE_BOOT"
+    source_deps
+    parse_args --boot "abc-boot"
+    assert_eq "abc-boot" "$ANALYZE_BOOT"
     test_end
 }
 
 test_arg_parse_current() {
-    test_start "arg parse --current sets ANALYZE_CURRENT"
-    local ac=false
-    set -- --current
-    while [ $# -gt 0 ]; do
-        case "$1" in
-            --session) shift 2 ;;
-            --boot) shift 2 ;;
-            --current) ac=true; shift ;;
-            --quick|--gpu-only|--memory-only|--output|--interactive) shift ;;
-            *) exit 1 ;;
-        esac
-    done
-    assert_eq "true" "$ac" "--current should set ANALYZE_CURRENT"
+    test_start "parse_args --current sets ANALYZE_CURRENT"
+    source_deps
+    parse_args --current
+    assert_eq "true" "$ANALYZE_CURRENT"
     test_end
 }
 
 test_arg_parse_quick() {
-    test_start "arg parse --quick sets QUICK_MODE and disables interactive"
-    local qm=false im=true
-    set -- --quick
-    while [ $# -gt 0 ]; do
-        case "$1" in
-            --session) shift 2 ;;
-            --boot) shift 2 ;;
-            --current) shift ;;
-            --quick) qm=true; im=false; shift ;;
-            --gpu-only) shift ;;
-            --memory-only) shift ;;
-            --output) shift 2 ;;
-            --interactive) im=true; shift ;;
-            *) exit 1 ;;
-        esac
-    done
-    assert_eq "true" "$qm" "--quick should set QUICK_MODE" || { test_end; return 1; }
-    assert_eq "false" "$im" "--quick should disable interactive"
+    test_start "parse_args --quick sets QUICK_MODE and disables interactive"
+    source_deps
+    INTERACTIVE_MODE=true
+    parse_args --quick
+    assert_eq "true" "$QUICK_MODE" || { test_end; return 1; }
+    assert_eq "false" "$INTERACTIVE_MODE"
     test_end
 }
 
 test_arg_parse_gpu_only() {
-    test_start "arg parse --gpu-only sets GPU_ONLY"
-    local go=false
-    set -- --gpu-only
-    while [ $# -gt 0 ]; do
-        case "$1" in
-            --session) shift 2 ;;
-            --boot) shift 2 ;;
-            --current) shift ;;
-            --quick) shift ;;
-            --gpu-only) go=true; shift ;;
-            --memory-only) shift ;;
-            --output) shift 2 ;;
-            --interactive) shift ;;
-            *) exit 1 ;;
-        esac
-    done
-    assert_eq "true" "$go" "--gpu-only should set GPU_ONLY"
+    test_start "parse_args --gpu-only sets GPU_ONLY"
+    source_deps
+    parse_args --gpu-only
+    assert_eq "true" "$GPU_ONLY"
     test_end
 }
 
 test_arg_parse_memory_only() {
-    test_start "arg parse --memory-only sets MEMORY_ONLY"
-    local mo=false
-    set -- --memory-only
-    while [ $# -gt 0 ]; do
-        case "$1" in
-            --session) shift 2 ;;
-            --boot) shift 2 ;;
-            --current|--quick|--gpu-only) shift ;;
-            --memory-only) mo=true; shift ;;
-            --output) shift 2 ;;
-            --interactive) shift ;;
-            *) exit 1 ;;
-        esac
-    done
-    assert_eq "true" "$mo" "--memory-only should set MEMORY_ONLY"
+    test_start "parse_args --memory-only sets MEMORY_ONLY"
+    source_deps
+    parse_args --memory-only
+    assert_eq "true" "$MEMORY_ONLY"
     test_end
 }
 
 test_arg_parse_output() {
-    test_start "arg parse --output sets OUTPUT_FILE"
-    local of=""
-    set -- --output "/tmp/report.txt"
-    while [ $# -gt 0 ]; do
-        case "$1" in
-            --session) shift 2 ;;
-            --boot) shift 2 ;;
-            --current|--quick|--gpu-only|--memory-only) shift ;;
-            --output) of="$2"; shift 2 ;;
-            --interactive) shift ;;
-            *) exit 1 ;;
-        esac
-    done
-    assert_eq "/tmp/report.txt" "$of" "--output should set OUTPUT_FILE"
+    test_start "parse_args --output sets OUTPUT_FILE"
+    source_deps
+    parse_args --output /tmp/some.txt
+    assert_eq "/tmp/some.txt" "$OUTPUT_FILE"
     test_end
 }
 
 test_arg_parse_interactive() {
-    test_start "arg parse --interactive forces interactive mode"
-    local im=false
-    set -- --interactive
-    while [ $# -gt 0 ]; do
-        case "$1" in
-            --session) shift 2 ;;
-            --boot) shift 2 ;;
-            --current|--quick|--gpu-only|--memory-only|--output) shift ;;
-            --interactive) im=true; shift ;;
-            *) exit 1 ;;
-        esac
-    done
-    assert_eq "true" "$im" "--interactive should set INTERACTIVE_MODE"
+    test_start "parse_args --interactive sets INTERACTIVE_MODE"
+    source_deps
+    parse_args --interactive
+    assert_eq "true" "$INTERACTIVE_MODE"
     test_end
 }
 
 test_arg_parse_unknown_exits() {
-    test_start "arg parse unknown option exits 1"
-    (
-        set -- --unknown-flag
-        while [ $# -gt 0 ]; do
-            case "$1" in
-                --session|--boot|--output) shift 2 ;;
-                --current|--quick|--gpu-only|--memory-only|--interactive) shift ;;
-                *) exit 1 ;;
-            esac
-        done
-        exit 0
-    )
-    local rc=$?
-    assert_eq 1 $rc "unknown option should exit 1"
+    test_start "parse_args unknown option exits 1"
+    source_deps
+    local rc=0
+    ( parse_args --unknown-flag ) >/dev/null 2>&1 || rc=$?
+    assert_eq 1 "$rc" "unknown option should exit 1"
+    test_end
+}
+
+test_arg_parse_value_missing_exits() {
+    test_start "parse_args rejects a missing or flag-looking value"
+    source_deps
+    local rc=0
+    ( parse_args --session ) >/dev/null 2>&1 || rc=$?
+    assert_eq 1 "$rc" "--session without value" || { test_end; return 1; }
+    rc=0
+    ( parse_args --session --current ) >/dev/null 2>&1 || rc=$?
+    assert_eq 1 "$rc" "--session must not swallow --current" || { test_end; return 1; }
+    rc=0
+    ( parse_args --output ) >/dev/null 2>&1 || rc=$?
+    assert_eq 1 "$rc" "--output without value"
     test_end
 }
 
 test_arg_parse_combined() {
-    test_start "arg parse combined --session --gpu-only --quick"
-    local as="" go=false qm=false im=true
-    set -- --session "test_999" --gpu-only --quick
-    while [ $# -gt 0 ]; do
-        case "$1" in
-            --session) as="$2"; shift 2 ;;
-            --boot) shift 2 ;;
-            --current) shift ;;
-            --quick) qm=true; im=false; shift ;;
-            --gpu-only) go=true; shift ;;
-            --memory-only) shift ;;
-            --output) shift 2 ;;
-            --interactive) shift ;;
-            *) exit 1 ;;
-        esac
-    done
-    assert_eq "test_999" "$as" "session should be set" || { test_end; return 1; }
-    assert_eq "true" "$go" "gpu-only should be set" || { test_end; return 1; }
-    assert_eq "true" "$qm" "quick should be set"
+    test_start "parse_args combined --session --gpu-only --quick"
+    source_deps
+    parse_args --session "test_999" --gpu-only --quick
+    assert_eq "test_999" "$ANALYZE_SESSION" || { test_end; return 1; }
+    assert_eq "true" "$GPU_ONLY" || { test_end; return 1; }
+    assert_eq "true" "$QUICK_MODE"
     test_end
 }
 
@@ -2027,31 +1518,83 @@ test_analyze_process_triggers_watchdog_rss_growth() {
 #  ANALYZE_KERNEL_FAULTS — JOURNAL FALLBACK
 # ═══════════════════════════════════════════════════════════════════
 test_analyze_kernel_faults_with_journal() {
-    test_start "analyze_kernel_faults with journal fallback adds [journal -b -1] prefix"
+    test_start "analyze_kernel_faults reads the journal of the analysed boot (-b -1)"
     source_deps
-    reset_scores
+    ANALYZE_BOOT="aaaaaaaabbbbbbbbccccccccdddddddd"
+    CURRENT_BOOT="11111111222222223333333344444444"
+    local freeze_ts=1000000
+    local cmds_file="$_TEST_DIR/sudo_cmds"
 
-    ANALYZE_SESSION="testsession_12345"
-
-    # Mock sudo to succeed and return journal oops lines
     sudo() {
+        echo "$*" >> "$cmds_file"
         case "$*" in
-            "-n true") return 0 ;;
-            "-n journalctl -b -1 -o short-precise --no-pager")
-                echo "Jun 12 10:00:00 host kernel: BUG: soft lockup on CPU#0"
-                echo "Jun 12 10:00:01 host kernel: general protection fault"
+            "-n /usr/bin/journalctl --list-boots --no-pager")
+                echo "-1 aaaaaaaabbbbbbbbccccccccdddddddd Thu 1970-01-12 00:00:00 UTC—Thu 1970-01-12 13:46:40 UTC"
+                echo " 0 11111111222222223333333344444444 Thu 1970-01-12 13:50:00 UTC—Thu 1970-01-12 14:00:00 UTC"
+                return 0 ;;
+            "-n /usr/bin/journalctl -b -1 -o short-precise --no-pager")
+                echo "Jan 12 13:45:00.000001 host kernel: BUG: soft lockup - CPU#0 stuck"
+                echo "Jan 12 13:46:39.000002 host kernel: general protection fault, probably for non-canonical address"
+                echo "Jan 12 13:46:00.000003 host whoopsie[123]: debug: Oops sent"
                 return 0 ;;
         esac
+        return 1
     }
 
-    # No dmesg logs — triggers journal fallback path
-    analyze_kernel_faults 1000000
+    analyze_kernel_faults "$freeze_ts"
 
-    assert_contains "$KERNEL_EVIDENCE" "[journal -b -1]" "should have journal prefix" || { test_end; return 1; }
+    assert_contains "$KERNEL_EVIDENCE" "[journal]" "should have journal marker" || { test_end; return 1; }
     assert_contains "$KERNEL_EVIDENCE" "BUG:" "should contain journal bug line" || { test_end; return 1; }
     assert_contains "$KERNEL_EVIDENCE" "general protection" "should contain GPF line" || { test_end; return 1; }
-    assert_eq 4 "$SCORE_KERNEL" "GPF should set SCORE_KERNEL=4"
+    assert_not_contains "$KERNEL_EVIDENCE" "whoopsie" "userspace lines are not kernel faults" || { test_end; return 1; }
+    assert_eq 4 "$SCORE_KERNEL" "GPF should set SCORE_KERNEL=4" || { test_end; return 1; }
+    assert_not_contains "$(cat "$cmds_file")" "-n true" "must probe with the real command, not sudo -n true"
+    test_end
+}
 
+test_analyze_kernel_faults_current_boot_journal() {
+    test_start "analyze_kernel_faults uses journalctl -k -b 0 for the current boot"
+    source_deps
+    CURRENT_BOOT="11111111222222223333333344444444"
+    ANALYZE_BOOT="$CURRENT_BOOT"
+    local freeze_ts
+    freeze_ts=$(date -d "2026-06-12T10:00:00+00:00" +%s)
+    sudo() {
+        case "$*" in
+            "-n /usr/bin/journalctl --list-boots --no-pager")
+                echo " 0 11111111222222223333333344444444 x"; return 0 ;;
+            "-n /usr/bin/journalctl -k -b 0 -o short-iso --no-pager")
+                echo "2026-06-12T09:59:30+0000 host kernel: Oops: 0000 [#1] SMP"
+                echo "2026-06-10T09:59:30+0000 host kernel: BUG: old unrelated oops"
+                return 0 ;;
+        esac
+        return 1
+    }
+    analyze_kernel_faults "$freeze_ts"
+    assert_contains "$KERNEL_EVIDENCE" "Oops: 0000" "recent line kept" || { test_end; return 1; }
+    assert_not_contains "$KERNEL_EVIDENCE" "old unrelated" "line outside the window dropped"
+    test_end
+}
+
+test_analyze_kernel_faults_no_userspace_false_positive() {
+    test_start "kernel fault pattern is case-sensitive and kernel-anchored"
+    source_deps
+    local freeze_ts=1000000
+    write_to_segment "dmesg" "20250101_120000" "D: [0] whoopsie.service: Deactivated successfully"
+    write_to_segment "dmesg" "20250101_120000" "D: [1] debug: starting thing"
+    write_to_segment "dmesg" "20250101_120000" "D: [2] Command line: BOOT_IMAGE=/vmlinuz BUG: nothing"
+    analyze_kernel_faults "$freeze_ts"
+    assert_eq 0 "$SCORE_KERNEL" "no kernel fault in these lines" || { test_end; return 1; }
+    assert_empty "$KERNEL_EVIDENCE"
+    test_end
+}
+
+test_analyze_kernel_faults_no_sudo_available() {
+    test_start "analyze_kernel_faults copes with sudo failing"
+    source_deps
+    sudo() { return 1; }
+    analyze_kernel_faults 1000000
+    assert_eq 0 "$SCORE_KERNEL" "no evidence, no abort"
     test_end
 }
 
@@ -2059,23 +1602,290 @@ test_analyze_kernel_faults_with_journal() {
 #  ANALYZE_GPU — JOURNAL FALLBACK
 # ═══════════════════════════════════════════════════════════════════
 test_analyze_gpu_journal_fallback() {
-    test_start "analyze_gpu falls back to journalctl when dmesg empty"
+    test_start "analyze_gpu falls back to the kernel journal when dmesg is empty"
     source_deps
-    reset_scores
-
-    # Override journalctl_k to return GPU timeout data (no-op default)
-    journalctl_k() {
-        echo "amdgpu ring timeout on ring 0"
-        echo "amdgpu fence timeout"
+    CURRENT_BOOT="11111111222222223333333344444444"
+    ANALYZE_BOOT="$CURRENT_BOOT"
+    local freeze_ts
+    freeze_ts=$(date -d "2026-06-12T10:00:00+00:00" +%s)
+    sudo() {
+        case "$*" in
+            "-n /usr/bin/journalctl --list-boots --no-pager")
+                echo " 0 11111111222222223333333344444444 x"; return 0 ;;
+            "-n /usr/bin/journalctl -k -b 0 -o short-iso --no-pager")
+                echo "2026-06-12T09:59:00+0000 host kernel: Command line: BOOT_IMAGE=/vmlinuz amdgpu.gpu_recovery=1"
+                echo "2026-06-12T09:59:30+0000 host kernel: amdgpu 0000:03:00.0: amdgpu: ring gfx_0.0.0 timeout, signaled seq=1"
+                echo "2026-06-12T09:59:31+0000 host kernel: amdgpu 0000:03:00.0: amdgpu: GPU reset(1) succeeded!"
+                return 0 ;;
+        esac
+        return 1
     }
+    analyze_gpu "$freeze_ts"
 
-    # No dmesg log files — triggers journal fallback in analyze_gpu
-    analyze_gpu 1000000
+    assert_eq 3 "$SCORE_GPU" "two real lines -> MEDIUM (cmdline line must not count)" || { test_end; return 1; }
+    assert_contains "$GPU_EVIDENCE" "ring gfx_0.0.0 timeout" || { test_end; return 1; }
+    assert_not_contains "$GPU_EVIDENCE" "Command line" "gpu_recovery cmdline param is not a GPU event"
+    test_end
+}
 
-    assert_eq 3 "$SCORE_GPU" "journal fallback should set SCORE_GPU=3" || { test_end; return 1; }
-    assert_not_empty "$GPU_EVIDENCE" "evidence should come from journal fallback" || { test_end; return 1; }
-    assert_contains "$GPU_EVIDENCE" "amdgpu" "evidence should contain amdgpu lines"
+test_analyze_gpu_cmdline_only_is_not_evidence() {
+    test_start "analyze_gpu: kernel cmdline gpu_recovery param is not evidence"
+    source_deps
+    CURRENT_BOOT="11111111222222223333333344444444"
+    ANALYZE_BOOT="$CURRENT_BOOT"
+    sudo() {
+        case "$*" in
+            "-n /usr/bin/journalctl --list-boots --no-pager") echo " 0 11111111222222223333333344444444 x"; return 0 ;;
+            "-n /usr/bin/journalctl -k -b 0 -o short-iso --no-pager")
+                echo "$(date +%Y-%m-%dT%H:%M:%S%z) host kernel: Command line: amdgpu.gpu_recovery=1 amdgpu.lockup_timeout=10000"
+                return 0 ;;
+        esac
+        return 1
+    }
+    analyze_gpu "$(date +%s)"
+    assert_eq 0 "$SCORE_GPU"
+    test_end
+}
 
+# ═══════════════════════════════════════════════════════════════════
+#  REGRESSIONS: windows anchored to the freeze, swap, NVMe, ordering
+# ═══════════════════════════════════════════════════════════════════
+test_dmesg_evidence_anchored_to_freeze() {
+    test_start "grep_dmesg drops lines far before or after the freeze"
+    source_deps
+    local freeze_ts
+    freeze_ts=$(date -d "2026-06-12T10:00:00+00:00" +%s)
+    write_to_segment "dmesg" "20260612_100000" "D: 2026-06-12T09:58:00,123456+00:00 Out of memory: Killed process 1 (a)"
+    write_to_segment "dmesg" "20260612_100000" "D: 2026-06-12T11:30:00,000000+00:00 Out of memory: Killed process 2 (post-reboot)"
+    write_to_segment "dmesg" "20260612_100000" "D: 2026-06-11T01:00:00,000000+00:00 Out of memory: Killed process 3 (ancient)"
+    touch_segment_mtime "dmesg" "20260612_100000" "$((freeze_ts + 60))"
+    local result
+    result=$(grep_dmesg "Out of memory" "$freeze_ts")
+    assert_contains "$result" "process 1" "pre-freeze line kept" || { test_end; return 1; }
+    assert_not_contains "$result" "post-reboot" "post-freeze line dropped" || { test_end; return 1; }
+    assert_not_contains "$result" "ancient" "line before the window dropped"
+    test_end
+}
+
+test_analyze_oom_current_ignores_replayed_old_lines() {
+    test_start "analyze_oom (live) ignores old ring-buffer replay"
+    source_deps
+    local now
+    now=$(date +%s)
+    write_to_segment "dmesg" "20260612_100000" "D: 2020-01-01T00:00:00,000000+00:00 Out of memory: Killed process 9 (old)"
+    analyze_oom "$now"
+    assert_eq 0 "$SCORE_OOM"
+    test_end
+}
+
+test_analyze_memory_no_swap_machine() {
+    test_start "analyze_memory_pressure: swapless machine (swapf=0) is not pressure"
+    source_deps
+    local freeze_ts=1000000 t
+    for t in 999900 999950 999990; do
+        write_to_segment "fast" "20250101_120000" "${t}|psimf=0.0|swapf=0|swapc=0|oomd=0|gtemp=50|ctemp=45"
+    done
+    touch_segment_mtime "fast" "20250101_120000" "$freeze_ts"
+    analyze_memory_pressure "$freeze_ts"
+    assert_eq 0 "$SCORE_MEM" "no swap configured -> no swap pressure"
+    test_end
+}
+
+test_analyze_memory_swapt_zero() {
+    test_start "analyze_memory_pressure honours swapt=0 and swapt>0"
+    source_deps
+    local freeze_ts=1000000
+    write_to_segment "fast" "20250101_120000" "999990|psimf=0.0|swapf=0|swapt=0"
+    touch_segment_mtime "fast" "20250101_120000" "$freeze_ts"
+    analyze_memory_pressure "$freeze_ts"
+    assert_eq 0 "$SCORE_MEM" "swapt=0 -> no swap" || { test_end; return 1; }
+    write_to_segment "fast" "20250101_120000" "999995|psimf=0.0|swapf=10|swapt=8192"
+    analyze_memory_pressure "$freeze_ts"
+    assert_eq 3 "$SCORE_MEM" "swapt>0 and swapf low -> pressure"
+    test_end
+}
+
+test_analyze_memory_ignores_post_freeze() {
+    test_start "analyze_memory_pressure ignores post-freeze samples"
+    source_deps
+    local freeze_ts=1000000
+    write_to_segment "fast" "20250101_120000" "1000050|psimf=95.0|swapf=500"
+    touch_segment_mtime "fast" "20250101_120000" "1000050"
+    analyze_memory_pressure "$freeze_ts"
+    assert_eq 0 "$SCORE_MEM"
+    test_end
+}
+
+test_analyze_thermal_cpu() {
+    test_start "analyze_thermal flags CPU over 95C and names the sensor"
+    source_deps
+    local freeze_ts=1000000
+    write_to_segment "fast" "20250101_120000" "999990|gtemp=50|ctemp=99.5"
+    touch_segment_mtime "fast" "20250101_120000" "$freeze_ts"
+    analyze_thermal "$freeze_ts"
+    assert_eq 3 "$SCORE_THERMAL" || { test_end; return 1; }
+    assert_contains "$THERMAL_INFO" "CPU 99"
+    test_end
+}
+
+test_analyze_nvme_ignores_cmdline() {
+    test_start "analyze_nvme ignores kernel command line parameters"
+    source_deps
+    write_to_segment "dmesg" "20250101_120000" "D: [0] Command line: BOOT_IMAGE=/vmlinuz nvme_core.default_ps_max_latency_us=0 amdgpu.lockup_timeout=10000"
+    analyze_nvme 1000000
+    assert_eq 0 "$SCORE_NVME"
+    test_end
+}
+
+test_analyze_nvme_real_timeout() {
+    test_start "analyze_nvme matches a real nvme timeout line"
+    source_deps
+    write_to_segment "dmesg" "20250101_120000" "D: [5] nvme nvme0: I/O 123 QID 4 timeout, aborting"
+    analyze_nvme 1000000
+    assert_eq 3 "$SCORE_NVME"
+    test_end
+}
+
+test_analyze_cpu_freq_newest_taint_across_segments() {
+    test_start "analyze_cpu_freq reports the newest taint across two segments"
+    source_deps
+    local freeze_ts=1000000
+    write_to_segment "cpu" "20250101_110000" "999940|fmax=3000|nhi=1|boost=1|taint=0"
+    write_to_segment "cpu" "20250101_120000" "999990|fmax=3000|nhi=1|boost=1|taint=4096"
+    touch_segment_mtime "cpu" "20250101_110000" "999945"
+    touch_segment_mtime "cpu" "20250101_120000" "$freeze_ts"
+    analyze_cpu_freq "$freeze_ts"
+    assert_contains "$CPU_FREQ_INFO" "tainted=4096"
+    test_end
+}
+
+test_analyze_process_triggers_ignores_post_freeze() {
+    test_start "analyze_process_triggers ignores post-reboot processes"
+    source_deps
+    local freeze_ts=1000000
+    write_to_segment "fast" "20250101_120000" "999890|top3=100,old,5000;"
+    write_to_segment "fast" "20250101_120000" "1000100|top3=777,newproc,9000;"
+    touch_segment_mtime "fast" "20250101_120000" "1000100"
+    analyze_process_triggers "$freeze_ts"
+    assert_not_contains "$PROCESS_TRIGGER" "newproc" "post-freeze top-3 must not be reported"
+    test_end
+}
+
+test_corrupt_segment_lines_do_not_abort() {
+    test_start "torn/empty segment lines do not abort the analysis under set -eu"
+    source_deps
+    set -euo pipefail
+    write_to_segment "fast" "20250101_120000" ""
+    write_to_segment "fast" "20250101_120000" "17 x|psimf=1"
+    write_to_segment "fast" "20250101_120000" "garbage"
+    write_to_segment "fast" "20250101_120000" "999990|psimf=1.0|swapf=500|gtemp=40|ctemp=40|top3=1,a,1;"
+    touch_segment_mtime "fast" "20250101_120000" 1000000
+    analyze_memory_pressure 1000000
+    analyze_thermal 1000000
+    analyze_process_triggers 1000000
+    set +euo pipefail
+    test_end
+}
+
+test_reset_analysis_state() {
+    test_start "reset_analysis_state clears every score and info global"
+    source_deps
+    SCORE_KERNEL=4; SCORE_MEM=3; KERNEL_EVIDENCE="x"; CPU_FREQ_INFO="y"; PSTORE_INFO="z"
+    GPU_POWER_ANOMALY=9; THERMAL_INFO="t"; CONTEXT_INFO="c"
+    reset_analysis_state
+    assert_eq 0 "$SCORE_KERNEL" || { test_end; return 1; }
+    assert_eq 0 "$SCORE_MEM" || { test_end; return 1; }
+    assert_eq 0 "$GPU_POWER_ANOMALY" || { test_end; return 1; }
+    assert_empty "$KERNEL_EVIDENCE$CPU_FREQ_INFO$PSTORE_INFO$THERMAL_INFO$CONTEXT_INFO"
+    test_end
+}
+
+test_latest_crashed_session_picks_newest() {
+    test_start "latest_crashed_session picks the highest epoch"
+    source_deps
+    create_crashed_session_file "zzzz_100" "b1" "2024-01-01T00:00:00+00:00" "2024-01-01T00:01:00+00:00"
+    create_crashed_session_file "aaaa_300" "b2" "2024-01-02T00:00:00+00:00" "2024-01-02T00:01:00+00:00"
+    create_crashed_session_file "mmmm_200" "b3" "2024-01-03T00:00:00+00:00" "2024-01-03T00:01:00+00:00"
+    assert_eq "aaaa_300" "$(latest_crashed_session)"
+    test_end
+}
+
+test_load_context_no_fallback_for_requested_session() {
+    test_start "load_context does not show another session's context"
+    source_deps
+    create_context_file "othersession_999"
+    ANALYZE_SESSION="wanted_111"
+    load_context
+    assert_empty "$CONTEXT_INFO" "other session's kernel/cmdline must not be shown" || { test_end; return 1; }
+    assert_contains "$CONTEXT_NOTE" "no context snapshot"
+    test_end
+}
+
+test_crash_bundle_segments_used_when_pruned() {
+    test_start "segment_files falls back to the session's crash bundle"
+    source_deps
+    ANALYZE_SESSION="boot_1000"
+    local b="$FD_ARCHIVE/crash_boot_1000_20250101_130000/segments"
+    mkdir -p "$b"
+    echo "D: x" > "$b/dmesg_20250101_120000.log"
+    touch -d "@1000000" "$b/dmesg_20250101_120000.log"
+    local result
+    result=$(segment_files dmesg 1000000 300)
+    assert_contains "$result" "crash_boot_1000"
+    test_end
+}
+
+test_generate_report_sections_flags() {
+    test_start "report: --memory-only keeps OOM, --gpu-only drops it, --quick drops excerpts"
+    source_deps
+    local freeze_ts=1000000 out="$_TEST_DIR/r.txt"
+    write_to_segment "heartbeat" "20250101_120000" "${freeze_ts} HEARTBEAT 1"
+    touch_segment_mtime "heartbeat" "20250101_120000" "$freeze_ts"
+    sudo() { return 1; }
+
+    MEMORY_ONLY=true; GPU_ONLY=false; QUICK_MODE=false
+    generate_report "$freeze_ts" "$out"
+    assert_contains "$(cat "$out")" "OOM (" "memory-only includes OOM" || { test_end; return 1; }
+    assert_not_contains "$(cat "$out")" "GPU HANG" "memory-only hides GPU" || { test_end; return 1; }
+
+    MEMORY_ONLY=false; GPU_ONLY=true
+    generate_report "$freeze_ts" "$out"
+    assert_not_contains "$(cat "$out")" "OOM (" "gpu-only hides OOM" || { test_end; return 1; }
+    assert_contains "$(cat "$out")" "GPU HANG" || { test_end; return 1; }
+
+    MEMORY_ONLY=false; GPU_ONLY=false; QUICK_MODE=true
+    generate_report "$freeze_ts" "$out"
+    assert_not_contains "$(cat "$out")" "RAW LOG EXCERPTS" "quick drops raw excerpts" || { test_end; return 1; }
+    QUICK_MODE=false
+    generate_report "$freeze_ts" "$out"
+    assert_contains "$(cat "$out")" "RAW LOG EXCERPTS"
+    test_end
+}
+
+test_cli_missing_option_value() {
+    test_start "options needing a value report usage instead of 'unbound variable'"
+    local out rc=0
+    out=$(bash "$(dirname "$0")/../diag-analyze.sh" --session 2>&1) || rc=$?
+    assert_eq 1 "$rc" || { test_end; return 1; }
+    assert_contains "$out" "requires a value" || { test_end; return 1; }
+    assert_not_contains "$out" "unbound variable"
+    test_end
+}
+
+test_cli_boot_resolves_session() {
+    test_start "--boot analyses that boot's session, not the current moment"
+    local boot="testboot_for_cli" start=1000000 last=1000300
+    local sid="${boot}_${start}"
+    create_crashed_session_file "$sid" "$boot" "2024-01-01T00:00:00+00:00" "$(date -d "@1000400" --iso-8601=seconds)"
+    mkdir -p "$FD_LOGS"
+    echo "${last}.5 HEARTBEAT 3" > "$FD_LOGS/heartbeat_20250101_120000.log"
+    touch -d "@$last" "$FD_LOGS/heartbeat_20250101_120000.log"
+    # a newer heartbeat segment from "now" must not be picked
+    echo "$(date +%s).1 HEARTBEAT 1" > "$FD_LOGS/heartbeat_20990101_120000.log"
+    local out
+    out=$(timeout 30 bash "$(dirname "$0")/../diag-analyze.sh" --boot "$boot" --quick 2>&1 </dev/null || true)
+    assert_contains "$out" "Session: $sid" "boot resolved to its session" || { test_end; return 1; }
+    assert_contains "$out" "$(date -d "@$last" +%Y-%m-%dT%H:%M)" "freeze time is the session's last heartbeat"
     test_end
 }
 
