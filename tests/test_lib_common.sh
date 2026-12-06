@@ -1246,7 +1246,7 @@ test_conf_sudo_commands_are_pinned() {
     test_start "diag.conf privileged commands are sudo -n with exact absolute args"
     local rc=0 out
     out=$(env -u FD_LOGS -u FD_DMESG_CMD -u FD_DMESG_PROBE_CMD -u FD_JOURNAL_CMD -u FD_AMDGPU_DEBUG_MASK_CMD FD_ROOT="$TEST_DIR/r" bash -c 'source "$1"; echo "$FD_DMESG_CMD|$FD_DMESG_PROBE_CMD|$FD_JOURNAL_CMD|$FD_AMDGPU_DEBUG_MASK_CMD"' _ "$(dirname "$0")/../diag.conf")
-    assert_eq "sudo -n /usr/bin/dmesg -w --time-format iso|sudo -n /usr/bin/dmesg --time-format iso|sudo -n /usr/bin/journalctl -f -p warn --no-pager -o short-iso|sudo -n /usr/bin/tee /sys/module/amdgpu/parameters/debug_mask" "$out" "exact sudoers-matching commands" || rc=1
+    assert_eq "sudo -n /usr/bin/dmesg -w --time-format iso|sudo -n /usr/bin/dmesg --time-format iso|sudo -n /usr/bin/journalctl -f -p warning --no-pager -o short-iso|sudo -n /usr/bin/tee /sys/module/amdgpu/parameters/debug_mask" "$out" "exact sudoers-matching commands" || rc=1
     [ "$rc" -eq 0 ]
     test_end
 }

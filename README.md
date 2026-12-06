@@ -95,7 +95,7 @@ Seven independent background processes, each writing to its own timestamped (UTC
 | **cpu** | 2 s | Per-CPU frequency min/avg/max, cores near max, boost flag, kernel taint (flips on the first oops) |
 | **watchdog** | 10 s | Per-target process monitoring: RSS, VSZ, CPU%, thread count, FD count, inotify watches, DRI FDs, child processes. Targets: `opencode`, `kilo` |
 | **detailed** | 60 s | Full `/proc/meminfo`, `/proc/vmstat`, `/proc/buddyinfo`, `/proc/slabinfo`, top-30 processes by RSS, inotify owners, socket summary, `iostat`, D-state processes, IRQ counts |
-| **dmesg+journal** | continuous | `dmesg -w` (kernel ring buffer) + `journalctl -f -p warn`. Every line prefixed `D:` or `J:` and ending in an `@rcv=<epoch>` receipt time; a `COLLECTOR START` marker opens each run. Needs the pinned sudoers rules. |
+| **dmesg+journal** | continuous | `dmesg -w` (kernel ring buffer) + `journalctl -f -p warning`. Every line prefixed `D:` or `J:` and ending in an `@rcv=<epoch>` receipt time; a `COLLECTOR START` marker opens each run. Needs the pinned sudoers rules. |
 
 ### Session Lifecycle
 

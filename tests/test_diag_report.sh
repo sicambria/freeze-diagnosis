@@ -31,6 +31,7 @@ case "$*" in
     "cmp "*) exit 1 ;;
     "-n /usr/bin/journalctl --list-boots --no-pager") [ -f "${STUB_BOOTS:-}" ] && cat "$STUB_BOOTS"; exit "${STUB_BOOTS_RC:-0}" ;;
     "-n /usr/bin/journalctl -b -1 -o short-precise --no-pager") [ -f "${STUB_JOURNAL:-}" ] && cat "$STUB_JOURNAL"; exit 0 ;;
+    "-n /usr/bin/journalctl -k -b 0 -o short-iso --no-pager") [ -f "${STUB_KLOG:-}" ] && cat "$STUB_KLOG"; exit 0 ;;
 esac
 if [ "$1" = install ] && [ "$#" = 9 ]; then
     case "$9" in *.freeze-diag.new) cp "$8" "$TEST_DIR/staged_sudoers" ;; esac
@@ -163,6 +164,31 @@ test_bundle_survives_many_segments_and_has_all_parts() {
     test_end
 }
 
+body_reset_reason() {
+    setup_report sess_1
+    export STUB_KLOG="$TEST_DIR/klog.txt"
+    printf '%s\n' "host kernel: Linux version x" \
+        "host kernel: x86/amd: Previous system reset reason [0x00800800]: internal CPU shutdown event occurred" > "$STUB_KLOG"
+    bash "$PROJ/diag-report.sh" --session sess_1 > /dev/null 2>&1
+    assert_contains "$(cat "$(bundle_dir)/reset-reason.txt")" "internal CPU shutdown event"
+}
+test_bundle_saves_hardware_reset_reason() {
+    test_start "crash bundle saves the reset reason the next boot reported"
+    run_body body_reset_reason
+    test_end
+}
+
+body_no_reset_reason_file_when_absent() {
+    setup_report sess_1
+    bash "$PROJ/diag-report.sh" --session sess_1 > /dev/null 2>&1
+    [ ! -e "$(bundle_dir)/reset-reason.txt" ]
+}
+test_bundle_has_no_reset_reason_file_when_none_reported() {
+    test_start "no reset-reason file when the kernel reported none"
+    run_body body_no_reset_reason_file_when_absent
+    test_end
+}
+
 body_pinned_sudo() {
     setup_report sess_1
     bash "$PROJ/diag-report.sh" --session sess_1 > /dev/null 2>&1
@@ -176,6 +202,7 @@ body_pinned_sudo() {
         case "$line" in
             "sudo -n /usr/bin/journalctl --list-boots --no-pager"|\
             "sudo -n /usr/bin/journalctl -b -1 -o short-precise --no-pager"|\
+            "sudo -n /usr/bin/journalctl -k -b 0 -o short-iso --no-pager"|\
             "sudo -n /usr/local/bin/fd-pstore-dump "*) ;;
             *) echo "unexpected sudo call: $line" >&2; return 1 ;;
         esac

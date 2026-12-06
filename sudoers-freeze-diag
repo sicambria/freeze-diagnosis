@@ -14,7 +14,7 @@
 
 <USERNAME> ALL=(root) NOPASSWD: /usr/bin/dmesg --time-format iso
 <USERNAME> ALL=(root) NOPASSWD: /usr/bin/dmesg -w --time-format iso
-<USERNAME> ALL=(root) NOPASSWD: /usr/bin/journalctl -f -p warn --no-pager -o short-iso
+<USERNAME> ALL=(root) NOPASSWD: /usr/bin/journalctl -f -p warning --no-pager -o short-iso
 <USERNAME> ALL=(root) NOPASSWD: /usr/bin/journalctl -b -1 -o short-precise --no-pager
 <USERNAME> ALL=(root) NOPASSWD: /usr/bin/journalctl --list-boots --no-pager
 <USERNAME> ALL=(root) NOPASSWD: /usr/bin/journalctl -k -b 0 -o short-iso --no-pager

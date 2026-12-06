@@ -595,6 +595,32 @@ EOF
     test_end
 }
 
+test_collector_dmesg_journal_failure_keeps_kernel_stream() {
+    test_start "dmesg: a failing journal reader is logged and does not stop the kernel stream"
+    local rc=0
+    cat > "$TEST_DIR/mock_dmesg.sh" <<'EOF'
+echo "2026-01-01T00:00:00,000001+00:00 kernel: first-line"
+sleep 2
+echo "2026-01-01T00:00:02,000001+00:00 kernel: late-line"
+sleep 4
+EOF
+    export FD_DMESG_PROBE_CMD="true"
+    export FD_DMESG_CMD="bash $TEST_DIR/mock_dmesg.sh"
+    printf 'echo "Unknown log level warn" >&2\nexit 1\n' > "$TEST_DIR/mock_journal_bad.sh"
+    export FD_JOURNAL_CMD="bash $TEST_DIR/mock_journal_bad.sh"
+    export FD_AMDGPU_DEBUG_MASK_CMD="tee $TEST_DIR/dm"
+    start_collector dmesg
+    local pid=$COLLECTOR_PID
+    wait_for 60 dmesg_log_contains "late-line" || { echo "kernel stream stopped with the journal" >&2; rc=1; }
+    assert_contains "$(cat "$FD_LOGS"/dmesg_*.log 2>/dev/null)" "J: Unknown log level warn" "journal error recorded" || rc=1
+    assert_contains "$(cat "$FD_LOGS/diag_events.log")" "journal reader ended" "journal end logged" || rc=1
+    kill -TERM "$pid"
+    wait_for 40 pid_gone "$pid" || { kill -9 "$pid" 2>/dev/null; rc=1; }
+    wait "$pid" 2>/dev/null
+    [ "$rc" -eq 0 ]
+    test_end
+}
+
 test_collector_dmesg_without_sudo_stays_alive() {
     test_start "dmesg: without sudo rules only the sync loop runs and TERM still stops it"
     local rc=0

@@ -193,21 +193,27 @@ main() {
     fsync_line "$FD_CURRENT_SEGMENT" "--- COLLECTOR START $(ts_iso) epoch=$(ts_epoch) boot=$boot sudo=$have_sudo ---"
 
     sync_loop 200>&- &
+    local keeper=$!
 
     if [ "$have_sudo" -eq 1 ]; then
         # Capture dmesg (continuous). fsync per line: kernel messages are
         # rare and the last ones before a panic are precisely the evidence we
         # need — an unsynced page cache line dies with the kernel.
         $FD_DMESG_CMD 2>/dev/null 200>&- | stream_reader D "$boot" 200>&- &
+        keeper=$!
 
-        # Capture journal (continuous, warn-and-above only — low volume)
-        $FD_JOURNAL_CMD 2>/dev/null 200>&- | stream_reader J "$boot" 200>&- &
+        # Capture journal (continuous, warning-and-above only — low volume).
+        # Its errors go into the stream, and its end is logged: a failing
+        # journal reader must neither stop the kernel stream nor go unnoticed.
+        {
+            $FD_JOURNAL_CMD 2>&1 200>&- | stream_reader J "$boot" 200>&-
+            echo "[$(ts_iso)] dmesg: journal reader ended (kernel stream continues)" >> "$FD_LOGS/diag_events.log"
+        } 200>&- &
     fi
 
-    # Wait for any worker to die, then stop the rest (the supervisor
-    # restarts this collector). Without sudo only the sync loop runs and this
-    # simply keeps the process (and its pidfile) alive.
-    wait -n 2>/dev/null || true
+    # Wait for the kernel stream (or, without sudo, the sync loop) to end,
+    # then stop the rest; the supervisor restarts this collector.
+    wait "$keeper" 2>/dev/null || true
     cleanup_bg_jobs
 }
 

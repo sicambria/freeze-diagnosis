@@ -990,6 +990,19 @@ test_analyze_pstore_reads_crash_bundle_copy() {
     test_end
 }
 
+test_reset_reason_info_reads_bundle() {
+    test_start "reset_reason_info prints the hardware reset reason saved in the crash bundle"
+    source_deps
+    FD_ARCHIVE="$TEST_DIR/archive"
+    ANALYZE_SESSION="bootr_999000"
+    assert_empty "$(reset_reason_info)" "no bundle, no output" || { test_end; return 1; }
+    local b="$FD_ARCHIVE/crash_${ANALYZE_SESSION}_20260101"
+    mkdir -p "$b"
+    echo "2026-12-06T19:17:02+0100 host kernel: x86/amd: Previous system reset reason [0x00800800]: internal CPU shutdown event occurred" > "$b/reset-reason.txt"
+    assert_eq "[0x00800800]: internal CPU shutdown event occurred" "$(reset_reason_info)"
+    test_end
+}
+
 # ═══════════════════════════════════════════════════════════════════
 #  ANALYZE_CPU_FREQ
 # ═══════════════════════════════════════════════════════════════════

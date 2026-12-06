@@ -202,7 +202,7 @@ bundle_journal_pstore() {
         local fifo="$FD_PID_DIR/freeze-diag-journal.$$.fifo" fpid=""
         mkfifo "$fifo" 2>/dev/null || { fifo="$bundle/.journal.$$.fifo"; mkfifo "$fifo" 2>/dev/null || fifo=""; }
         if [ -n "$fifo" ]; then
-            { { grep -aE 'BUG:|Oops|general protection|soft lockup|hung task|double fault|stack guard|invalid opcode|machine check|MCE|segfault|amdgpu.*(ERROR|timeout|reset|fault)|RIP: 0010' || true; } | \
+            { { grep -aE 'BUG:|Oops|general protection|soft lockup|hung task|double fault|stack guard|invalid opcode|[Mm]achine [Cc]heck|mce: \[Hardware Error\]|segfault|amdgpu.*(ERROR|timeout|reset|fault)|RIP: 0010' || true; } | \
                 tail -n 2000 > "$bundle/journal-prev-boot-faults.txt"; } < "$fifo" &
             fpid=$!
             { sudo -n /usr/bin/journalctl -b -1 -o short-precise --no-pager 2>/dev/null || true; } | \
@@ -212,6 +212,15 @@ bundle_journal_pstore() {
         fi
     fi
     BUNDLE_NOTE="$note"
+
+    # AMD platforms report why the previous boot ended (thermal trip, power
+    # button, CPU shutdown, sync flood, ...) early in the next boot's kernel
+    # log. It describes the crashed boot only when that is the previous one.
+    if [ "$offset" = "-1" ]; then
+        { sudo -n /usr/bin/journalctl -k -b 0 -o short-iso --no-pager 2>/dev/null || true; } | \
+            { grep -a -m1 'Previous system reset reason' || true; } > "$bundle/reset-reason.txt"
+        [ -s "$bundle/reset-reason.txt" ] || rm -f "$bundle/reset-reason.txt"
+    fi
 
     # Kernel panic records (root-only; via the installed helper)
     local pstore_bin="/usr/local/bin/fd-pstore-dump"

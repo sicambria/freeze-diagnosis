@@ -443,6 +443,18 @@ analyze_kernel_faults() {
     KERNEL_EVIDENCE="$matches"
 }
 
+# Hardware reset reason the next boot reported (AMD), as saved in the crash
+# bundle by diag-report.sh. Prints nothing when there is none.
+reset_reason_info() {
+    [ -n "${ANALYZE_SESSION:-}" ] && [ -n "${FD_ARCHIVE:-}" ] || return 0
+    local f
+    for f in "$FD_ARCHIVE/crash_${ANALYZE_SESSION}_"*/reset-reason.txt; do
+        [ -r "$f" ] || continue
+        sed -n '1s/.*Previous system reset reason //p' "$f"
+        return 0
+    done
+}
+
 # ---- pstore: kernel panic records ----
 # Lists records near the freeze; root-only contents are noted (and are
 # auto-copied into crash bundles when fd-pstore-dump is installed).
@@ -990,6 +1002,8 @@ generate_report() {
         local session_label="${ANALYZE_SESSION:-${ANALYZE_BOOT:-$CURRENT_BOOT}}"
         echo "Session: $session_label"
         echo "Freeze at: $ftime_str"
+        local reset_reason; reset_reason=$(reset_reason_info)
+        [ -z "$reset_reason" ] || echo "Hardware reset reason (next boot): $reset_reason"
         if [ -n "$same_boot_info" ]; then
             local crash_count="${same_boot_info%%|*}"
             local crash_list="${same_boot_info#*|}"
