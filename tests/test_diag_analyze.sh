@@ -247,12 +247,12 @@ test_find_freeze_time_no_session_gap() {
     local sid="${boot}_${session_start}"
 
     # A >3s stall mid-segment (I/O pressure) must NOT hide the later beats
-    create_segment "heartbeat" "20250101_120000"
-    write_to_segment "heartbeat" "20250101_120000" "1000000.5 HEARTBEAT 1"
-    write_to_segment "heartbeat" "20250101_120000" "1000001.5 HEARTBEAT 2"
-    write_to_segment "heartbeat" "20250101_120000" "1000010.5 HEARTBEAT 3"  # 9s stall
-    write_to_segment "heartbeat" "20250101_120000" "1000011.5 HEARTBEAT 4"
-    touch_segment_mtime "heartbeat" "20250101_120000" "$((session_start + 11))"
+    create_segment "heartbeat" "19700101_120000"
+    write_to_segment "heartbeat" "19700101_120000" "1000000.5 HEARTBEAT 1"
+    write_to_segment "heartbeat" "19700101_120000" "1000001.5 HEARTBEAT 2"
+    write_to_segment "heartbeat" "19700101_120000" "1000010.5 HEARTBEAT 3"  # 9s stall
+    write_to_segment "heartbeat" "19700101_120000" "1000011.5 HEARTBEAT 4"
+    touch_segment_mtime "heartbeat" "19700101_120000" "$((session_start + 11))"
     create_session_file "$sid" "$boot" "running" "2024-01-01T00:00:00+00:00" 99999999
 
     local result
@@ -266,13 +266,13 @@ test_find_freeze_time_excludes_recovery_session() {
     source_deps
     local boot="testboot" start=1000000 next=1000500
     local sid="${boot}_${start}"
-    create_segment "heartbeat" "20250101_120000"
-    write_to_segment "heartbeat" "20250101_120000" "1000100.1 HEARTBEAT 1"
-    write_to_segment "heartbeat" "20250101_120000" "1000200.1 HEARTBEAT 2"
+    create_segment "heartbeat" "19700101_120000"
+    write_to_segment "heartbeat" "19700101_120000" "1000100.1 HEARTBEAT 1"
+    write_to_segment "heartbeat" "19700101_120000" "1000200.1 HEARTBEAT 2"
     # post-reboot beats written by the recovery session (same segment file)
-    write_to_segment "heartbeat" "20250101_120000" "1000510.1 HEARTBEAT 1"
-    write_to_segment "heartbeat" "20250101_120000" "1000511.1 HEARTBEAT 2"
-    touch_segment_mtime "heartbeat" "20250101_120000" "1000511"
+    write_to_segment "heartbeat" "19700101_120000" "1000510.1 HEARTBEAT 1"
+    write_to_segment "heartbeat" "19700101_120000" "1000511.1 HEARTBEAT 2"
+    touch_segment_mtime "heartbeat" "19700101_120000" "1000511"
     create_session_file "$sid" "$boot" "running" "2024-01-01T00:00:00+00:00" 99999999
     create_session_file "${boot}_${next}" "$boot" "running" "2024-01-01T00:08:00+00:00" $$
 
@@ -288,11 +288,11 @@ test_find_freeze_time_detected_at_bounds() {
     local boot="testboot" start=1000000
     local sid="${boot}_${start}"
     local detected_epoch=1000300
-    create_segment "heartbeat" "20250101_120000"
-    write_to_segment "heartbeat" "20250101_120000" "1000100 HEARTBEAT 1"
-    write_to_segment "heartbeat" "20250101_120000" "1000250 HEARTBEAT 2"
-    write_to_segment "heartbeat" "20250101_120000" "1000400 HEARTBEAT 3"
-    touch_segment_mtime "heartbeat" "20250101_120000" "1000400"
+    create_segment "heartbeat" "19700101_120000"
+    write_to_segment "heartbeat" "19700101_120000" "1000100 HEARTBEAT 1"
+    write_to_segment "heartbeat" "19700101_120000" "1000250 HEARTBEAT 2"
+    write_to_segment "heartbeat" "19700101_120000" "1000400 HEARTBEAT 3"
+    touch_segment_mtime "heartbeat" "19700101_120000" "1000400"
     create_crashed_session_file "$sid" "$boot" "2024-01-01T00:00:00+00:00" "$(date -d "@$detected_epoch" --iso-8601=seconds)"
 
     local result
@@ -307,11 +307,11 @@ test_find_freeze_time_no_session_no_gap() {
     local session_start=1000000 boot="testboot"
     local sid="${boot}_${session_start}"
 
-    create_segment "heartbeat" "20250101_120000"
-    write_to_segment "heartbeat" "20250101_120000" "1000001 beat 1"
-    write_to_segment "heartbeat" "20250101_120000" "1000002 beat 2"
-    write_to_segment "heartbeat" "20250101_120000" "1000003 beat 3"
-    touch_segment_mtime "heartbeat" "20250101_120000" "$((session_start + 3))"
+    create_segment "heartbeat" "19700101_120000"
+    write_to_segment "heartbeat" "19700101_120000" "1000001 beat 1"
+    write_to_segment "heartbeat" "19700101_120000" "1000002 beat 2"
+    write_to_segment "heartbeat" "19700101_120000" "1000003 beat 3"
+    touch_segment_mtime "heartbeat" "19700101_120000" "$((session_start + 3))"
     create_session_file "$sid" "$boot" "running" "2024-01-01T00:00:00+00:00" 99999999
 
     local result
@@ -338,9 +338,9 @@ test_find_freeze_time_no_detected_at_long_session() {
 SESSEOF
     # Session ran for 5 hours; the last heartbeat is far past start+600
     local last_ts=$((session_start + 18000))
-    create_segment "heartbeat" "20250101_120000"
-    write_to_segment "heartbeat" "20250101_120000" "${last_ts}.2 HEARTBEAT 9"
-    touch_segment_mtime "heartbeat" "20250101_120000" "$last_ts"
+    create_segment "heartbeat" "19700101_120000"
+    write_to_segment "heartbeat" "19700101_120000" "${last_ts}.2 HEARTBEAT 9"
+    touch_segment_mtime "heartbeat" "19700101_120000" "$last_ts"
 
     local result
     result=$(find_freeze_time "$sid")
@@ -351,10 +351,10 @@ SESSEOF
 test_find_freeze_time_no_session_id() {
     test_start "find_freeze_time with empty session_id uses latest heartbeat"
     source_deps
-    create_segment "heartbeat" "20250101_120000"
-    write_to_segment "heartbeat" "20250101_120000" "2000000 newer beat"
-    create_segment "heartbeat" "20250101_110000"
-    write_to_segment "heartbeat" "20250101_110000" "1000000 older beat"
+    create_segment "heartbeat" "19700101_120000"
+    write_to_segment "heartbeat" "19700101_120000" "2000000 newer beat"
+    create_segment "heartbeat" "19700101_110000"
+    write_to_segment "heartbeat" "19700101_110000" "1000000 older beat"
 
     local result
     result=$(find_freeze_time "")
@@ -377,8 +377,8 @@ test_find_freeze_time_no_heartbeat_files() {
 test_grep_logs_finds_pattern() {
     test_start "grep_logs finds matching pattern in segments"
     source_deps
-    write_to_segment "dmesg" "20250101_120000" "D: [timestamp] amdgpu ring timeout"
-    write_to_segment "fast" "20250101_120000" "normal log line"
+    write_to_segment "dmesg" "19700101_120000" "D: [timestamp] amdgpu ring timeout"
+    write_to_segment "fast" "19700101_120000" "normal log line"
     local result
     result=$(grep_logs "amdgpu")
     assert_contains "$result" "amdgpu" "should find amdgpu line" || { test_end; return 1; }
@@ -392,7 +392,7 @@ test_grep_logs_finds_pattern() {
 test_grep_logs_no_match() {
     test_start "grep_logs returns empty for no match"
     source_deps
-    write_to_segment "dmesg" "20250101_120000" "D: some log"
+    write_to_segment "dmesg" "19700101_120000" "D: some log"
     local result
     result=$(grep_logs "NONEXISTENT_PATTERN_ZZZ")
     assert_empty "$result"
@@ -411,9 +411,9 @@ test_grep_logs_no_files() {
 test_grep_dmesg_multiple_matches() {
     test_start "grep_dmesg finds multiple matching lines"
     source_deps
-    write_to_segment "dmesg" "20250101_120000" "D: [0] amdgpu ring timeout on ring 0"
-    write_to_segment "dmesg" "20250101_120000" "D: [1] amdgpu fence timeout"
-    write_to_segment "dmesg" "20250101_120000" "D: [2] random other message"
+    write_to_segment "dmesg" "19700101_120000" "D: [0] amdgpu ring timeout on ring 0"
+    write_to_segment "dmesg" "19700101_120000" "D: [1] amdgpu fence timeout"
+    write_to_segment "dmesg" "19700101_120000" "D: [2] random other message"
     local result
     result=$(grep_dmesg "amdgpu")
     local count
@@ -428,14 +428,14 @@ test_grep_dmesg_multiple_matches() {
 test_recent_stream_files_returns_sorted() {
     test_start "recent_stream_files returns files oldest first"
     source_deps
-    write_to_segment "gpu" "20250101_100000" "old data"
-    write_to_segment "gpu" "20250101_120000" "middle data"
-    write_to_segment "gpu" "20250101_140000" "new data"
+    write_to_segment "gpu" "19700101_100000" "old data"
+    write_to_segment "gpu" "19700101_120000" "middle data"
+    write_to_segment "gpu" "19700101_140000" "new data"
     local now
     now=$(date +%s)
-    touch -d "@$((now - 900))" "$FD_LOGS/gpu_20250101_100000.log"
-    touch -d "@$((now - 600))" "$FD_LOGS/gpu_20250101_120000.log"
-    touch -d "@$((now - 300))" "$FD_LOGS/gpu_20250101_140000.log"
+    touch -d "@$((now - 900))" "$FD_LOGS/gpu_19700101_100000.log"
+    touch -d "@$((now - 600))" "$FD_LOGS/gpu_19700101_120000.log"
+    touch -d "@$((now - 300))" "$FD_LOGS/gpu_19700101_140000.log"
 
     local result
     result=$(recent_stream_files gpu "$now" 1200)
@@ -457,8 +457,8 @@ test_recent_stream_files_empty() {
 test_recent_stream_files_ignores_other_streams() {
     test_start "recent_stream_files ignores other stream files"
     source_deps
-    write_to_segment "gpu" "20250101_120000" "gpu data"
-    write_to_segment "fast" "20250101_120000" "fast data"
+    write_to_segment "gpu" "19700101_120000" "gpu data"
+    write_to_segment "fast" "19700101_120000" "fast data"
     local result
     result=$(recent_stream_files gpu "$(date +%s)")
     assert_contains "$result" "gpu" "should include gpu files" || { test_end; return 1; }
@@ -469,11 +469,11 @@ test_recent_stream_files_ignores_other_streams() {
 test_recent_stream_files_maxage_filter() {
     test_start "recent_stream_files only returns segments near the freeze"
     source_deps
-    write_to_segment "gpu" "20250101_100000" "very old"
-    write_to_segment "gpu" "20250101_120000" "recent"
+    write_to_segment "gpu" "19700101_100000" "very old"
+    write_to_segment "gpu" "19700101_120000" "recent"
     local freeze=2000000
-    touch -d "@$((freeze - 90000))" "$FD_LOGS/gpu_20250101_100000.log"
-    touch -d "@$((freeze - 100))"  "$FD_LOGS/gpu_20250101_120000.log"
+    touch -d "@$((freeze - 90000))" "$FD_LOGS/gpu_19700101_100000.log"
+    touch -d "@$((freeze - 100))"  "$FD_LOGS/gpu_19700101_120000.log"
 
     local result
     result=$(recent_stream_files gpu "$freeze" 300)
@@ -485,16 +485,16 @@ test_recent_stream_files_maxage_filter() {
 test_recent_stream_files_anchored_to_freeze_not_now() {
     test_start "recent_stream_files for an old freeze: crash segment comes first"
     source_deps
-    write_to_segment "gpu" "20250101_100000" "pre-crash"
-    write_to_segment "gpu" "20250105_100000" "much later"
+    write_to_segment "gpu" "19700101_100000" "pre-crash"
+    write_to_segment "gpu" "19700105_100000" "much later"
     local freeze=1700000000
-    touch -d "@$((freeze - 10))" "$FD_LOGS/gpu_20250101_100000.log"
-    touch -d "@$((freeze + 400000))" "$FD_LOGS/gpu_20250105_100000.log"
+    touch -d "@$((freeze - 10))" "$FD_LOGS/gpu_19700101_100000.log"
+    touch -d "@$((freeze + 400000))" "$FD_LOGS/gpu_19700105_100000.log"
 
     local result first
     result=$(recent_stream_files gpu "$freeze" 300)
     first=$(echo "$result" | head -1)
-    assert_contains "$first" "20250101_100000" "the crash segment comes first"
+    assert_contains "$first" "19700101_100000" "the crash segment comes first"
     test_end
 }
 
@@ -566,9 +566,9 @@ test_analyze_gpu_high_severity() {
     test_start "analyze_gpu score=4 for >2 matches"
     source_deps
     reset_scores
-    write_to_segment "dmesg" "20250101_120000" "D: [0] amdgpu ring timeout on ring 0"
-    write_to_segment "dmesg" "20250101_120000" "D: [1] amdgpu fence timeout"
-    write_to_segment "dmesg" "20250101_120000" "D: [2] amdgpu GPU fault"
+    write_to_segment "dmesg" "19700101_120000" "D: [0] amdgpu ring timeout on ring 0"
+    write_to_segment "dmesg" "19700101_120000" "D: [1] amdgpu fence timeout"
+    write_to_segment "dmesg" "19700101_120000" "D: [2] amdgpu GPU fault"
     analyze_gpu 1000000
     assert_eq 4 "$SCORE_GPU" ">2 matches should set SCORE_GPU=4" || { test_end; return 1; }
     assert_not_empty "$GPU_EVIDENCE" "GPU_EVIDENCE should contain matches"
@@ -579,7 +579,7 @@ test_analyze_gpu_medium_severity() {
     test_start "analyze_gpu score=3 for 1-2 matches"
     source_deps
     reset_scores
-    write_to_segment "dmesg" "20250101_120000" "D: [0] amdgpu ring timeout on ring 0"
+    write_to_segment "dmesg" "19700101_120000" "D: [0] amdgpu ring timeout on ring 0"
     analyze_gpu 1000000
     assert_eq 3 "$SCORE_GPU" "1 match should set SCORE_GPU=3" || { test_end; return 1; }
     assert_not_empty "$GPU_EVIDENCE"
@@ -600,11 +600,11 @@ test_analyze_gpu_power_anomaly_detected() {
     test_start "analyze_gpu_power_anomaly detects sustained high power/busy ratio"
     source_deps
     local freeze_ts=1000000
-    write_to_segment "gpu" "20250101_120000" "999980|busy=5|power=40.00|vram=4096"
-    write_to_segment "gpu" "20250101_120000" "999985|busy=5|power=45.50|vram=4096"
-    write_to_segment "gpu" "20250101_120000" "999990|busy=10|power=50.00|vram=4096"
-    write_to_segment "gpu" "20250101_120000" "999995|busy=5|power=30.00|vram=4096"
-    touch_segment_mtime "gpu" "20250101_120000" "$freeze_ts"
+    write_to_segment "gpu" "19700101_120000" "999980|busy=5|power=40.00|vram=4096"
+    write_to_segment "gpu" "19700101_120000" "999985|busy=5|power=45.50|vram=4096"
+    write_to_segment "gpu" "19700101_120000" "999990|busy=10|power=50.00|vram=4096"
+    write_to_segment "gpu" "19700101_120000" "999995|busy=5|power=30.00|vram=4096"
+    touch_segment_mtime "gpu" "19700101_120000" "$freeze_ts"
 
     analyze_gpu_power_anomaly "$freeze_ts"
     assert_ne "0" "$GPU_POWER_ANOMALY" "power anomaly should be non-zero" || { test_end; return 1; }
@@ -617,11 +617,11 @@ test_analyze_gpu_power_anomaly_idle_apu_ignored() {
     test_start "analyze_gpu_power_anomaly ignores an idle APU (low absolute power)"
     source_deps
     local freeze_ts=1000000
-    write_to_segment "gpu" "20250101_120000" "999980|busy=1|power=5.00"
-    write_to_segment "gpu" "20250101_120000" "999985|busy=1|power=5.00"
-    write_to_segment "gpu" "20250101_120000" "999990|busy=1|power=5.00"
-    write_to_segment "gpu" "20250101_120000" "999995|busy=1|power=5.00"
-    touch_segment_mtime "gpu" "20250101_120000" "$freeze_ts"
+    write_to_segment "gpu" "19700101_120000" "999980|busy=1|power=5.00"
+    write_to_segment "gpu" "19700101_120000" "999985|busy=1|power=5.00"
+    write_to_segment "gpu" "19700101_120000" "999990|busy=1|power=5.00"
+    write_to_segment "gpu" "19700101_120000" "999995|busy=1|power=5.00"
+    touch_segment_mtime "gpu" "19700101_120000" "$freeze_ts"
     analyze_gpu_power_anomaly "$freeze_ts"
     assert_eq "0" "$GPU_POWER_ANOMALY" "5W at 1% is a normal idle APU" || { test_end; return 1; }
     assert_eq 0 "$SCORE_GPU"
@@ -632,10 +632,10 @@ test_analyze_gpu_power_anomaly_needs_sustained() {
     test_start "analyze_gpu_power_anomaly needs consecutive samples"
     source_deps
     local freeze_ts=1000000
-    write_to_segment "gpu" "20250101_120000" "999980|busy=5|power=40.00"
-    write_to_segment "gpu" "20250101_120000" "999985|busy=50|power=20.00"
-    write_to_segment "gpu" "20250101_120000" "999990|busy=5|power=40.00"
-    touch_segment_mtime "gpu" "20250101_120000" "$freeze_ts"
+    write_to_segment "gpu" "19700101_120000" "999980|busy=5|power=40.00"
+    write_to_segment "gpu" "19700101_120000" "999985|busy=50|power=20.00"
+    write_to_segment "gpu" "19700101_120000" "999990|busy=5|power=40.00"
+    touch_segment_mtime "gpu" "19700101_120000" "$freeze_ts"
     analyze_gpu_power_anomaly "$freeze_ts"
     assert_eq "0" "$GPU_POWER_ANOMALY" "two isolated spikes are not a hang signature"
     test_end
@@ -645,10 +645,10 @@ test_analyze_gpu_ignores_post_freeze_samples() {
     test_start "analyze_gpu_power_anomaly ignores samples after the freeze"
     source_deps
     local freeze_ts=1000000
-    write_to_segment "gpu" "20250101_120000" "1000010|busy=5|power=40.00"
-    write_to_segment "gpu" "20250101_120000" "1000020|busy=5|power=40.00"
-    write_to_segment "gpu" "20250101_120000" "1000030|busy=5|power=40.00"
-    touch_segment_mtime "gpu" "20250101_120000" "1000030"
+    write_to_segment "gpu" "19700101_120000" "1000010|busy=5|power=40.00"
+    write_to_segment "gpu" "19700101_120000" "1000020|busy=5|power=40.00"
+    write_to_segment "gpu" "19700101_120000" "1000030|busy=5|power=40.00"
+    touch_segment_mtime "gpu" "19700101_120000" "1000030"
     analyze_gpu_power_anomaly "$freeze_ts"
     assert_eq "0" "$GPU_POWER_ANOMALY" "post-reboot samples must not count as pre-freeze"
     test_end
@@ -661,7 +661,7 @@ test_analyze_oom_detected() {
     test_start "analyze_oom score=4 for OOM matches"
     source_deps
     reset_scores
-    write_to_segment "dmesg" "20250101_120000" "D: [0] Out of memory: Killed process 1234 (firefox)"
+    write_to_segment "dmesg" "19700101_120000" "D: [0] Out of memory: Killed process 1234 (firefox)"
     analyze_oom 1000000
     assert_eq 4 "$SCORE_OOM" "OOM match should set SCORE_OOM=4" || { test_end; return 1; }
     assert_not_empty "$OOM_EVIDENCE"
@@ -682,7 +682,7 @@ test_analyze_oom_killed_process() {
     test_start "analyze_oom detects Killed process pattern"
     source_deps
     reset_scores
-    write_to_segment "dmesg" "20250101_120000" "D: [0] Killed process 5678 (chrome)"
+    write_to_segment "dmesg" "19700101_120000" "D: [0] Killed process 5678 (chrome)"
     analyze_oom 1000000
     assert_eq 4 "$SCORE_OOM" "Killed process should trigger OOM score"
     test_end
@@ -695,7 +695,7 @@ test_analyze_nvme_detected() {
     test_start "analyze_nvme score=3 for NVMe errors"
     source_deps
     reset_scores
-    write_to_segment "dmesg" "20250101_120000" "D: [0] nvme nvme0: I/O error"
+    write_to_segment "dmesg" "19700101_120000" "D: [0] nvme nvme0: I/O error"
     analyze_nvme 1000000
     assert_eq 3 "$SCORE_NVME" "NVMe error should set SCORE_NVME=3" || { test_end; return 1; }
     assert_not_empty "$NVME_EVIDENCE"
@@ -717,7 +717,7 @@ test_analyze_nvme_false_positive_fault() {
     source_deps
     reset_scores
     # This line should NOT match because "fault" requires word boundary
-    write_to_segment "dmesg" "20250101_120000" "D: [0] nvme default_ps_max_latency_us"
+    write_to_segment "dmesg" "19700101_120000" "D: [0] nvme default_ps_max_latency_us"
     analyze_nvme 1000000
     assert_eq 0 "$SCORE_NVME" "should not match default_ps_max_latency_us"
     test_end
@@ -731,7 +731,7 @@ test_analyze_memory_pressure_high_psi() {
     source_deps
     reset_scores
     local freeze_ts=1000000
-    write_to_segment "fast" "20250101_120000" "${freeze_ts}|psimf=95.0|swapf=500|oomd=0|gtemp=50|ctemp=45"
+    write_to_segment "fast" "19700101_120000" "${freeze_ts}|psimf=95.0|swapf=500|oomd=0|gtemp=50|ctemp=45"
     analyze_memory_pressure "$freeze_ts"
     assert_eq 3 "$SCORE_MEM" "high PSI should set SCORE_MEM=3"
     test_end
@@ -742,7 +742,7 @@ test_analyze_memory_pressure_low_swap() {
     source_deps
     reset_scores
     local freeze_ts=1000000
-    write_to_segment "fast" "20250101_120000" "${freeze_ts}|psimf=10.0|swapf=50|oomd=0|gtemp=50|ctemp=45"
+    write_to_segment "fast" "19700101_120000" "${freeze_ts}|psimf=10.0|swapf=50|oomd=0|gtemp=50|ctemp=45"
     analyze_memory_pressure "$freeze_ts"
     assert_eq 3 "$SCORE_MEM" "low swap should set SCORE_MEM=3"
     test_end
@@ -753,7 +753,7 @@ test_analyze_memory_pressure_no_pressure() {
     source_deps
     reset_scores
     local freeze_ts=1000000
-    write_to_segment "fast" "20250101_120000" "${freeze_ts}|psimf=10.0|swapf=500|oomd=0|gtemp=50|ctemp=45"
+    write_to_segment "fast" "19700101_120000" "${freeze_ts}|psimf=10.0|swapf=500|oomd=0|gtemp=50|ctemp=45"
     analyze_memory_pressure "$freeze_ts"
     assert_eq 0 "$SCORE_MEM" "normal values should leave SCORE_MEM=0"
     test_end
@@ -767,7 +767,7 @@ test_analyze_thermal_over_95() {
     source_deps
     reset_scores
     local freeze_ts=1000000
-    write_to_segment "fast" "20250101_120000" "999990|psimf=10|swapf=500|oomd=0|gtemp=98.0|ctemp=70"
+    write_to_segment "fast" "19700101_120000" "999990|psimf=10|swapf=500|oomd=0|gtemp=98.0|ctemp=70"
     analyze_thermal "$freeze_ts"
     assert_eq 3 "$SCORE_THERMAL" "GPU >95°C should set SCORE_THERMAL=3"
     test_end
@@ -778,7 +778,7 @@ test_analyze_thermal_normal() {
     source_deps
     reset_scores
     local freeze_ts=1000000
-    write_to_segment "fast" "20250101_120000" "999990|psimf=10|swapf=500|oomd=0|gtemp=65.0|ctemp=50"
+    write_to_segment "fast" "19700101_120000" "999990|psimf=10|swapf=500|oomd=0|gtemp=65.0|ctemp=50"
     analyze_thermal "$freeze_ts"
     assert_eq 0 "$SCORE_THERMAL" "normal temps should leave SCORE_THERMAL=0"
     test_end
@@ -802,9 +802,9 @@ test_analyze_process_triggers_new_process() {
     reset_scores
     local freeze_ts=1000000
     # Early sample (age > 60): has pid 100
-    write_to_segment "fast" "20250101_120000" "999920|psimf=10|swapf=500|oomd=0|gtemp=50|ctemp=45|xpss=1000|top3=100,bash,50000;200,Xorg,80000"
+    write_to_segment "fast" "19700101_120000" "999920|psimf=10|swapf=500|oomd=0|gtemp=50|ctemp=45|xpss=1000|top3=100,bash,50000;200,Xorg,80000"
     # Late sample (age <= 60): pid 100 persisted, pid 300 is new
-    write_to_segment "fast" "20250101_120000" "999950|psimf=10|swapf=500|oomd=0|gtemp=50|ctemp=45|xpss=1000|top3=100,bash,50000;300,newproc,90000"
+    write_to_segment "fast" "19700101_120000" "999950|psimf=10|swapf=500|oomd=0|gtemp=50|ctemp=45|xpss=1000|top3=100,bash,50000;300,newproc,90000"
 
     analyze_process_triggers "$freeze_ts"
     assert_not_empty "$PROCESS_TRIGGER" "should detect new process" || { test_end; return 1; }
@@ -817,8 +817,8 @@ test_analyze_process_triggers_xorg_jump() {
     source_deps
     reset_scores
     local freeze_ts=1000000
-    write_to_segment "fast" "20250101_120000" "999920|psimf=10|swapf=500|oomd=0|gtemp=50|ctemp=45|xpss=10000|top3=100,bash,50000"
-    write_to_segment "fast" "20250101_120000" "999950|psimf=10|swapf=500|oomd=0|gtemp=50|ctemp=45|xpss=40000|top3=100,bash,50000"
+    write_to_segment "fast" "19700101_120000" "999920|psimf=10|swapf=500|oomd=0|gtemp=50|ctemp=45|xpss=10000|top3=100,bash,50000"
+    write_to_segment "fast" "19700101_120000" "999950|psimf=10|swapf=500|oomd=0|gtemp=50|ctemp=45|xpss=40000|top3=100,bash,50000"
 
     analyze_process_triggers "$freeze_ts"
     assert_contains "$PROCESS_TRIGGER" "Xorg RSS jumped" "should detect Xorg RSS jump"
@@ -830,8 +830,8 @@ test_analyze_process_triggers_no_triggers() {
     source_deps
     reset_scores
     local freeze_ts=1000000
-    write_to_segment "fast" "20250101_120000" "999920|psimf=10|swapf=500|oomd=0|gtemp=50|ctemp=45|xpss=5000|top3=100,bash,50000;200,Xorg,60000"
-    write_to_segment "fast" "20250101_120000" "999950|psimf=10|swapf=500|oomd=0|gtemp=50|ctemp=45|xpss=6000|top3=100,bash,50000;200,Xorg,60000"
+    write_to_segment "fast" "19700101_120000" "999920|psimf=10|swapf=500|oomd=0|gtemp=50|ctemp=45|xpss=5000|top3=100,bash,50000;200,Xorg,60000"
+    write_to_segment "fast" "19700101_120000" "999950|psimf=10|swapf=500|oomd=0|gtemp=50|ctemp=45|xpss=6000|top3=100,bash,50000;200,Xorg,60000"
 
     analyze_process_triggers "$freeze_ts"
     assert_empty "$PROCESS_TRIGGER" "no changes should leave trigger empty"
@@ -878,7 +878,7 @@ test_analyze_kernel_faults_gpf() {
     test_start "analyze_kernel_faults score=4 for general protection fault"
     source_deps
     reset_scores
-    write_to_segment "dmesg" "20250101_120000" "D: [0] general protection fault, probably for non-canonical address"
+    write_to_segment "dmesg" "19700101_120000" "D: [0] general protection fault, probably for non-canonical address"
     analyze_kernel_faults 1000000
     assert_eq 4 "$SCORE_KERNEL" "GPF should set SCORE_KERNEL=4" || { test_end; return 1; }
     assert_not_empty "$KERNEL_EVIDENCE"
@@ -890,7 +890,7 @@ test_analyze_kernel_faults_soft_lockup() {
     source_deps
     reset_scores
     # "BUG:" takes precedence over "soft lockup" in the scoring logic
-    write_to_segment "dmesg" "20250101_120000" "D: [0] watchdog: BUG: soft lockup - CPU#0 stuck for 22s!"
+    write_to_segment "dmesg" "19700101_120000" "D: [0] watchdog: BUG: soft lockup - CPU#0 stuck for 22s!"
     analyze_kernel_faults 1000000
     assert_eq 4 "$SCORE_KERNEL" "BUG: with soft lockup should set SCORE_KERNEL=4"
     test_end
@@ -900,7 +900,7 @@ test_analyze_kernel_faults_mce() {
     test_start "analyze_kernel_faults score=4 for machine check"
     source_deps
     reset_scores
-    write_to_segment "dmesg" "20250101_120000" "D: [0] mce: [Hardware Error]: Machine check events logged"
+    write_to_segment "dmesg" "19700101_120000" "D: [0] mce: [Hardware Error]: Machine check events logged"
     analyze_kernel_faults 1000000
     assert_eq 4 "$SCORE_KERNEL" "MCE should set SCORE_KERNEL=4"
     test_end
@@ -910,7 +910,7 @@ test_analyze_kernel_faults_no_match() {
     test_start "analyze_kernel_faults score=0 with no faults"
     source_deps
     reset_scores
-    write_to_segment "dmesg" "20250101_120000" "D: [0] normal kernel message"
+    write_to_segment "dmesg" "19700101_120000" "D: [0] normal kernel message"
     analyze_kernel_faults 1000000
     assert_eq 0 "$SCORE_KERNEL" "no kernel fault should leave SCORE_KERNEL=0"
     test_end
@@ -920,8 +920,8 @@ test_analyze_kernel_faults_filters_mce_in_kernel() {
     test_start "analyze_kernel_faults filters MCE: In-kernel noise"
     source_deps
     reset_scores
-    write_to_segment "dmesg" "20250101_120000" "D: [0] MCE: In-kernel MCE recovery event"
-    write_to_segment "dmesg" "20250101_120000" "D: [1] machine check: real error"
+    write_to_segment "dmesg" "19700101_120000" "D: [0] MCE: In-kernel MCE recovery event"
+    write_to_segment "dmesg" "19700101_120000" "D: [1] machine check: real error"
     analyze_kernel_faults 1000000
     assert_eq 4 "$SCORE_KERNEL" "should still detect real MCE" || { test_end; return 1; }
     assert_not_contains "$KERNEL_EVIDENCE" "In-kernel" "should filter In-kernel line"
@@ -945,24 +945,48 @@ test_analyze_pstore_elevates_score() {
     test_start "analyze_pstore elevates SCORE_KERNEL when records exist"
     source_deps
     reset_scores
-    SCORE_KERNEL=0
-    # Create a mock pstore record with mtime within the window
-    # freeze_ts = 1000000, window: (1000000-3600)=996400 to (1000000+86400)=1086400
+    local freeze_ts=1000000
     local fake_pstore="$TEST_DIR/fake_pstore"
     mkdir -p "$fake_pstore"
-    echo "panic data" > "$fake_pstore/record1"
-    touch -d "@$((freeze_ts + 100))" "$fake_pstore/record1"
+    echo "panic data" > "$fake_pstore/dmesg-ramoops-0"
+    touch -d "@$((freeze_ts + 100))" "$fake_pstore/dmesg-ramoops-0"
+    FD_PSTORE_DIRS="$fake_pstore"
+    analyze_pstore "$freeze_ts"
+    assert_eq 3 "$SCORE_KERNEL" "record in window raises SCORE_KERNEL" || { test_end; return 1; }
+    assert_contains "$PSTORE_INFO" "dmesg-ramoops-0" "record listed"
+    test_end
+}
 
-    # Temporarily override the pstore paths
-    local old_d1="/var/lib/systemd/pstore/*"
-    local old_d2="/sys/fs/pstore/*"
+test_analyze_pstore_ignores_records_outside_window() {
+    test_start "analyze_pstore ignores records far from the freeze"
+    source_deps
+    reset_scores
+    local freeze_ts=1000000
+    local fake_pstore="$TEST_DIR/fake_pstore"
+    mkdir -p "$fake_pstore"
+    echo "old" > "$fake_pstore/dmesg-ramoops-0"
+    touch -d "@$((freeze_ts - 10 * 86400))" "$fake_pstore/dmesg-ramoops-0"
+    FD_PSTORE_DIRS="$fake_pstore"
+    analyze_pstore "$freeze_ts"
+    assert_eq 0 "$SCORE_KERNEL" && assert_empty "$PSTORE_INFO"
+    test_end
+}
 
-    # We can't easily override the for loop, but we can just test the function logic
-    # by examining what happens when no real pstore files exist
-    # The function only detects real system pstore files.
-    # For test, we just verify it handles absence gracefully.
-    analyze_pstore 1000000
-    assert_empty "$PSTORE_INFO" "no real pstore files should return empty"
+test_analyze_pstore_reads_crash_bundle_copy() {
+    test_start "analyze_pstore scans pstore copies inside the session's crash bundle"
+    source_deps
+    reset_scores
+    local freeze_ts=1000000 sid="bootx_999000"
+    FD_PSTORE_DIRS="$TEST_DIR/nonexistent"
+    FD_ARCHIVE="$TEST_DIR/archive"
+    ANALYZE_SESSION="$sid"
+    local rec="$FD_ARCHIVE/crash_${sid}_20260101/pstore.AbCdEf/copy-pstore-x"
+    mkdir -p "$rec"
+    printf 'Kernel panic - not syncing: Fatal exception\n' > "$rec/dmesg-efi-1"
+    touch -d "@$((freeze_ts + 5))" "$rec/dmesg-efi-1"
+    analyze_pstore "$freeze_ts"
+    assert_eq 4 "$SCORE_KERNEL" "panic text in bundle copy is HIGH" || { test_end; return 1; }
+    assert_contains "$PSTORE_INFO" "Kernel panic"
     test_end
 }
 
@@ -974,8 +998,8 @@ test_analyze_cpu_freq_with_data() {
     source_deps
     reset_scores
     local freeze_ts=1000000
-    write_to_segment "cpu" "20250101_120000" "999990|fmax=4200|nhi=2|boost=1|taint=0"
-    write_to_segment "cpu" "20250101_120000" "999995|fmax=4300|nhi=3|boost=1|taint=0"
+    write_to_segment "cpu" "19700101_120000" "999990|fmax=4200|nhi=2|boost=1|taint=0"
+    write_to_segment "cpu" "19700101_120000" "999995|fmax=4300|nhi=3|boost=1|taint=0"
 
     analyze_cpu_freq "$freeze_ts"
     assert_not_empty "$CPU_FREQ_INFO" "should produce cpu freq info" || { test_end; return 1; }
@@ -998,8 +1022,8 @@ test_analyze_cpu_freq_ignores_out_of_window() {
     source_deps
     reset_scores
     local freeze_ts=1000000
-    write_to_segment "cpu" "20250101_120000" "999800|fmax=4000|nhi=1|boost=1|taint=0"
-    write_to_segment "cpu" "20250101_120000" "999950|fmax=4200|nhi=2|boost=1|taint=0"
+    write_to_segment "cpu" "19700101_120000" "999800|fmax=4000|nhi=1|boost=1|taint=0"
+    write_to_segment "cpu" "19700101_120000" "999950|fmax=4200|nhi=2|boost=1|taint=0"
 
     analyze_cpu_freq "$freeze_ts"
     # 999800 is 200s before freeze_ts → outside 120s window, should be excluded
@@ -1158,160 +1182,6 @@ test_arg_parse_combined() {
 # ═══════════════════════════════════════════════════════════════════
 
 # ═══════════════════════════════════════════════════════════════════
-#  GENERATE_REPORT
-# ═══════════════════════════════════════════════════════════════════
-generate_report() {
-    local freeze_ts="$1"
-    local report_file="$2"
-
-    local ftime_str
-    ftime_str=$(date -d "@$freeze_ts" --iso-8601=seconds 2>/dev/null || echo "$freeze_ts")
-
-    analyze_gpu "$freeze_ts"
-    analyze_oom "$freeze_ts"
-    analyze_nvme "$freeze_ts"
-    local gpu_evidence="$GPU_EVIDENCE" oom_evidence="$OOM_EVIDENCE" nvme_evidence="$NVME_EVIDENCE"
-    analyze_memory_pressure "$freeze_ts"
-    analyze_thermal "$freeze_ts"
-    analyze_process_triggers "$freeze_ts"
-    analyze_leak "$freeze_ts"
-    analyze_kernel_faults "$freeze_ts"
-    analyze_pstore "$freeze_ts"
-    analyze_cpu_freq "$freeze_ts"
-    load_context
-
-    local same_boot_info
-    same_boot_info=$(check_same_boot_crashes "${CURRENT_BOOT:-}" "${ANALYZE_SESSION:-}")
-
-    {
-        echo "FREEZE DIAGNOSIS REPORT — $ftime_str"
-        echo "═══════════════════════════════════════════════"
-        local session_label="${ANALYZE_SESSION:-${ANALYZE_BOOT:-$CURRENT_BOOT}}"
-        echo "Session: $session_label"
-        echo "Freeze at: $ftime_str"
-        if [ -n "$same_boot_info" ]; then
-            local crash_count="${same_boot_info%%|*}"
-            local crash_list="${same_boot_info#*|}"
-            echo "Same-boot crashes: $crash_count previous crash(es) in this boot"
-            while IFS= read -r l; do echo "  $l"; done <<< "$crash_list"
-        fi
-        if [ -n "$CONTEXT_INFO" ]; then
-            echo "SESSION CONTEXT (kernel / firmware / freq posture)"
-            echo "$CONTEXT_INFO"
-        fi
-        echo ""
-
-        echo "FINDINGS (severity: ████ HIGH  ███ MEDIUM  ██ LOW  █ NONE)"
-        echo ""
-
-        echo "$(severity_blocks "$SCORE_KERNEL") KERNEL FAULT ($(severity_label "$SCORE_KERNEL"))"
-        if [ -n "$KERNEL_EVIDENCE" ]; then
-            echo "$KERNEL_EVIDENCE" | head -15 | while IFS= read -r l; do echo "  $l"; done
-            echo "  NOTE: oops/GPF/lockup lines are kernel-level faults that"
-            echo "  userspace cannot cause — suspect kernel bug or hardware"
-            echo "  (repeated single-bit pointer corruption across kernels = HW)."
-        else
-            echo "  No kernel oops/GPF/lockup/MCE evidence captured."
-        fi
-        if [ -n "$PSTORE_INFO" ]; then
-            echo "  Panic records (pstore) near this freeze:"
-            printf '%s' "$PSTORE_INFO"
-            echo "  (root-only; auto-copied into archive/ crash bundles when fd-pstore-dump is installed)"
-        fi
-        echo ""
-
-        if [ -n "$CPU_FREQ_INFO" ]; then
-            echo "CPU FREQ BEFORE FREEZE (transient/boost forensics)"
-            echo "$CPU_FREQ_INFO"
-            echo ""
-        fi
-
-        if [ "$GPU_ONLY" = false ] || [ "$GPU_ONLY" = true ]; then
-            echo "$(severity_blocks "$SCORE_GPU") GPU HANG ($(severity_label "$SCORE_GPU"))"
-            if [ -n "$gpu_evidence" ]; then
-                echo "$gpu_evidence" | tail -5 | while IFS= read -r l; do echo "  $l"; done
-            fi
-            if [ "$GPU_POWER_ANOMALY" != 0 ]; then
-                echo "  GPU power anomaly: ${GPU_POWER_ANOMALY}W per % busy (threshold >4.0)"
-            fi
-            if [ -z "$gpu_evidence" ] && [ "$GPU_POWER_ANOMALY" = 0 ]; then
-                echo "  No GPU fault evidence in dmesg or journal."
-            fi
-            echo ""
-        fi
-
-        if [ "$MEMORY_ONLY" = false ] && [ "$GPU_ONLY" = false ]; then
-            echo "$(severity_blocks "$SCORE_OOM") OOM ($(severity_label "$SCORE_OOM"))"
-            if [ -n "$oom_evidence" ]; then
-                echo "$oom_evidence" | tail -5 | while IFS= read -r l; do echo "  $l"; done
-            else
-                echo "  No OOM killer activity in dmesg or journal."
-            fi
-            echo ""
-        fi
-
-        if [ "$GPU_ONLY" = false ] && [ "$MEMORY_ONLY" = false ]; then
-            echo "$(severity_blocks "$SCORE_NVME") NVMe ($(severity_label "$SCORE_NVME"))"
-            if [ -n "$nvme_evidence" ]; then
-                echo "$nvme_evidence" | tail -5 | while IFS= read -r l; do echo "  $l"; done
-            else
-                echo "  No NVMe errors in dmesg or journal."
-            fi
-            echo ""
-        fi
-
-        if [ "$GPU_ONLY" = false ]; then
-            echo "$(severity_blocks "$SCORE_MEM") MEMORY PRESSURE ($(severity_label "$SCORE_MEM"))"
-            if [ "$SCORE_MEM" -gt 0 ]; then
-                echo "  High memory pressure before freeze (PSI / swap)."
-            else
-                echo "  Normal memory pressure leading to freeze."
-            fi
-            echo ""
-        fi
-
-        echo "$(severity_blocks "$SCORE_THERMAL") THERMAL ($(severity_label "$SCORE_THERMAL"))"
-        if [ "$SCORE_THERMAL" -gt 0 ]; then
-            echo "  GPU/CPU temperature exceeded 95°C before freeze."
-        else
-            echo "  Temperatures within safe range."
-        fi
-        echo ""
-
-        echo "$(severity_blocks "$SCORE_LEAK") PROCESS LEAK ($(severity_label "$SCORE_LEAK"))"
-        if [ "$SCORE_LEAK" -gt 0 ]; then
-            echo "  Process RSS growth detected (see trigger analysis below)."
-        else
-            echo "  No significant memory leak detected."
-        fi
-        echo ""
-
-        if [ -n "$PROCESS_TRIGGER" ]; then
-            echo "PROCESS TRIGGER ANALYSIS (60s window before freeze)"
-            echo "───────────────────────────────────────────────────"
-            echo -n "$PROCESS_TRIGGER"
-            echo ""
-        fi
-
-        echo "RAW LOG EXCERPTS (last 10 lines each stream)"
-        echo "─────────────────────────────────────────────"
-        for stream in heartbeat fast cpu gpu watchdog detailed dmesg; do
-            echo "--- $stream ---"
-            local lf
-            lf=$(ls -t "$FD_LOGS/${stream}_"*.log 2>/dev/null | head -1 || true)
-            if [ -n "$lf" ]; then
-                tail -10 "$lf" 2>/dev/null || echo "(empty)"
-            else
-                echo "(no logs)"
-            fi
-            echo ""
-        done
-
-        echo "Full report saved to: $report_file"
-    } > "$report_file"
-}
-
-# ═══════════════════════════════════════════════════════════════════
 #  GENERATE REPORT — FULL INTEGRATION
 # ═══════════════════════════════════════════════════════════════════
 test_generate_report_basic() {
@@ -1338,33 +1208,33 @@ test_generate_report_basic() {
     detected_at=""
 
     # Heartbeat with gap (for freeze time detection path)
-    create_segment "heartbeat" "20250101_120000"
-    write_to_segment "heartbeat" "20250101_120000" "$((freeze_ts - 10)) beat 1"
-    write_to_segment "heartbeat" "20250101_120000" "$((freeze_ts - 5)) beat 2"
-    write_to_segment "heartbeat" "20250101_120000" "${freeze_ts} beat 3"
-    touch_segment_mtime "heartbeat" "20250101_120000" "$((session_start - 600))"
+    create_segment "heartbeat" "19700101_120000"
+    write_to_segment "heartbeat" "19700101_120000" "$((freeze_ts - 10)) beat 1"
+    write_to_segment "heartbeat" "19700101_120000" "$((freeze_ts - 5)) beat 2"
+    write_to_segment "heartbeat" "19700101_120000" "${freeze_ts} beat 3"
+    touch_segment_mtime "heartbeat" "19700101_120000" "$((session_start - 600))"
 
     # Fast stream — thermal above threshold + memory pressure
-    create_segment "fast" "20250101_120000"
-    write_to_segment "fast" "20250101_120000" "$((freeze_ts - 60))|psimf=95.0|swapf=50|oomd=0|gtemp=98.0|ctemp=70|xpss=1000|top3=100,bash,50000"
-    write_to_segment "fast" "20250101_120000" "$((freeze_ts - 10))|psimf=10.0|swapf=500|oomd=0|gtemp=65.0|ctemp=50|xpss=1000"
+    create_segment "fast" "19700101_120000"
+    write_to_segment "fast" "19700101_120000" "$((freeze_ts - 60))|psimf=95.0|swapf=50|oomd=0|gtemp=98.0|ctemp=70|xpss=1000|top3=100,bash,50000"
+    write_to_segment "fast" "19700101_120000" "$((freeze_ts - 10))|psimf=10.0|swapf=500|oomd=0|gtemp=65.0|ctemp=50|xpss=1000"
 
     # GPU stream with power data
-    create_segment "gpu" "20250101_120000"
-    write_to_segment "gpu" "20250101_120000" "$((freeze_ts - 10))|busy=10|power=50|vram=4096|temp=65"
+    create_segment "gpu" "19700101_120000"
+    write_to_segment "gpu" "19700101_120000" "$((freeze_ts - 10))|busy=10|power=50|vram=4096|temp=65"
 
     # CPU stream
-    create_segment "cpu" "20250101_120000"
-    write_to_segment "cpu" "20250101_120000" "$((freeze_ts - 10))|fmax=4200|nhi=2|boost=1|taint=0"
+    create_segment "cpu" "19700101_120000"
+    write_to_segment "cpu" "19700101_120000" "$((freeze_ts - 10))|fmax=4200|nhi=2|boost=1|taint=0"
 
     # Dmesg — GPU, OOM, NVMe, kernel evidence
-    create_segment "dmesg" "20250101_120000"
-    write_to_segment "dmesg" "20250101_120000" "D: [0] amdgpu ring timeout on ring 0"
-    write_to_segment "dmesg" "20250101_120000" "D: [1] amdgpu fence timeout"
-    write_to_segment "dmesg" "20250101_120000" "D: [2] amdgpu GPU fault"
-    write_to_segment "dmesg" "20250101_120000" "D: [3] Out of memory: Killed process 1234 (firefox)"
-    write_to_segment "dmesg" "20250101_120000" "D: [4] nvme nvme0: I/O error"
-    write_to_segment "dmesg" "20250101_120000" "D: [5] general protection fault"
+    create_segment "dmesg" "19700101_120000"
+    write_to_segment "dmesg" "19700101_120000" "D: [0] amdgpu ring timeout on ring 0"
+    write_to_segment "dmesg" "19700101_120000" "D: [1] amdgpu fence timeout"
+    write_to_segment "dmesg" "19700101_120000" "D: [2] amdgpu GPU fault"
+    write_to_segment "dmesg" "19700101_120000" "D: [3] Out of memory: Killed process 1234 (firefox)"
+    write_to_segment "dmesg" "19700101_120000" "D: [4] nvme nvme0: I/O error"
+    write_to_segment "dmesg" "19700101_120000" "D: [5] general protection fault"
 
     local report_file="$TEST_DIR/report.txt"
     generate_report "$freeze_ts" "$report_file"
@@ -1432,9 +1302,9 @@ test_interactive_menu_option6() {
     reset_scores
 
     # Create heartbeat files so find_freeze_time works
-    create_segment "heartbeat" "20250101_120000"
-    write_to_segment "heartbeat" "20250101_120000" "999950 beat 1"
-    write_to_segment "heartbeat" "20250101_120000" "999995 beat 2"
+    create_segment "heartbeat" "19700101_120000"
+    write_to_segment "heartbeat" "19700101_120000" "999950 beat 1"
+    write_to_segment "heartbeat" "19700101_120000" "999995 beat 2"
 
     # Create context so report is richer
     create_context_file "${CURRENT_BOOT}_999000"
@@ -1458,11 +1328,11 @@ test_main_execution_with_session() {
     local sid="${boot}_${session_start}"
 
     # Create heartbeat with gap so freeze time is detected
-    create_segment "heartbeat" "20250101_120000"
-    write_to_segment "heartbeat" "20250101_120000" "$((session_start - 5)) beat 1"
-    write_to_segment "heartbeat" "20250101_120000" "$((session_start + 0)) beat 2"
-    write_to_segment "heartbeat" "20250101_120000" "$((session_start + 10)) beat 3"
-    touch_segment_mtime "heartbeat" "20250101_120000" "$session_start"
+    create_segment "heartbeat" "19700101_120000"
+    write_to_segment "heartbeat" "19700101_120000" "$((session_start - 5)) beat 1"
+    write_to_segment "heartbeat" "19700101_120000" "$((session_start + 0)) beat 2"
+    write_to_segment "heartbeat" "19700101_120000" "$((session_start + 10)) beat 3"
+    touch_segment_mtime "heartbeat" "19700101_120000" "$session_start"
 
     # Crashed session file with detected_at beyond cutoff+120
     local started="2001-09-09T01:46:40+00:00"
@@ -1499,10 +1369,10 @@ test_analyze_process_triggers_watchdog_rss_growth() {
     local freeze_ts=1000000
 
     # Early watchdog sample (age > 150): pid 1001 RSS=100 (100MB)
-    create_segment "watchdog" "20250101_120000"
-    write_to_segment "watchdog" "20250101_120000" "$((freeze_ts - 200))|pid=1001|rss=100|target=firefox|fd=30|vsz=2000000"
+    create_segment "watchdog" "19700101_120000"
+    write_to_segment "watchdog" "19700101_120000" "$((freeze_ts - 200))|pid=1001|rss=100|target=firefox|fd=30|vsz=2000000"
     # Late watchdog sample (age <= 150): pid 1001 RSS=150 (150MB) — delta 50MB > 20MB
-    write_to_segment "watchdog" "20250101_120000" "$((freeze_ts - 100))|pid=1001|rss=150|target=firefox|fd=30|vsz=2000000"
+    write_to_segment "watchdog" "19700101_120000" "$((freeze_ts - 100))|pid=1001|rss=150|target=firefox|fd=30|vsz=2000000"
 
     analyze_process_triggers "$freeze_ts"
 
@@ -1580,9 +1450,9 @@ test_analyze_kernel_faults_no_userspace_false_positive() {
     test_start "kernel fault pattern is case-sensitive and kernel-anchored"
     source_deps
     local freeze_ts=1000000
-    write_to_segment "dmesg" "20250101_120000" "D: [0] whoopsie.service: Deactivated successfully"
-    write_to_segment "dmesg" "20250101_120000" "D: [1] debug: starting thing"
-    write_to_segment "dmesg" "20250101_120000" "D: [2] Command line: BOOT_IMAGE=/vmlinuz BUG: nothing"
+    write_to_segment "dmesg" "19700101_120000" "D: [0] whoopsie.service: Deactivated successfully"
+    write_to_segment "dmesg" "19700101_120000" "D: [1] debug: starting thing"
+    write_to_segment "dmesg" "19700101_120000" "D: [2] Command line: BOOT_IMAGE=/vmlinuz BUG: nothing"
     analyze_kernel_faults "$freeze_ts"
     assert_eq 0 "$SCORE_KERNEL" "no kernel fault in these lines" || { test_end; return 1; }
     assert_empty "$KERNEL_EVIDENCE"
@@ -1683,9 +1553,9 @@ test_analyze_memory_no_swap_machine() {
     source_deps
     local freeze_ts=1000000 t
     for t in 999900 999950 999990; do
-        write_to_segment "fast" "20250101_120000" "${t}|psimf=0.0|swapf=0|swapc=0|oomd=0|gtemp=50|ctemp=45"
+        write_to_segment "fast" "19700101_120000" "${t}|psimf=0.0|swapf=0|swapc=0|oomd=0|gtemp=50|ctemp=45"
     done
-    touch_segment_mtime "fast" "20250101_120000" "$freeze_ts"
+    touch_segment_mtime "fast" "19700101_120000" "$freeze_ts"
     analyze_memory_pressure "$freeze_ts"
     assert_eq 0 "$SCORE_MEM" "no swap configured -> no swap pressure"
     test_end
@@ -1695,11 +1565,11 @@ test_analyze_memory_swapt_zero() {
     test_start "analyze_memory_pressure honours swapt=0 and swapt>0"
     source_deps
     local freeze_ts=1000000
-    write_to_segment "fast" "20250101_120000" "999990|psimf=0.0|swapf=0|swapt=0"
-    touch_segment_mtime "fast" "20250101_120000" "$freeze_ts"
+    write_to_segment "fast" "19700101_120000" "999990|psimf=0.0|swapf=0|swapt=0"
+    touch_segment_mtime "fast" "19700101_120000" "$freeze_ts"
     analyze_memory_pressure "$freeze_ts"
     assert_eq 0 "$SCORE_MEM" "swapt=0 -> no swap" || { test_end; return 1; }
-    write_to_segment "fast" "20250101_120000" "999995|psimf=0.0|swapf=10|swapt=8192"
+    write_to_segment "fast" "19700101_120000" "999995|psimf=0.0|swapf=10|swapt=8192"
     analyze_memory_pressure "$freeze_ts"
     assert_eq 3 "$SCORE_MEM" "swapt>0 and swapf low -> pressure"
     test_end
@@ -1709,8 +1579,8 @@ test_analyze_memory_ignores_post_freeze() {
     test_start "analyze_memory_pressure ignores post-freeze samples"
     source_deps
     local freeze_ts=1000000
-    write_to_segment "fast" "20250101_120000" "1000050|psimf=95.0|swapf=500"
-    touch_segment_mtime "fast" "20250101_120000" "1000050"
+    write_to_segment "fast" "19700101_120000" "1000050|psimf=95.0|swapf=500"
+    touch_segment_mtime "fast" "19700101_120000" "1000050"
     analyze_memory_pressure "$freeze_ts"
     assert_eq 0 "$SCORE_MEM"
     test_end
@@ -1720,8 +1590,8 @@ test_analyze_thermal_cpu() {
     test_start "analyze_thermal flags CPU over 95C and names the sensor"
     source_deps
     local freeze_ts=1000000
-    write_to_segment "fast" "20250101_120000" "999990|gtemp=50|ctemp=99.5"
-    touch_segment_mtime "fast" "20250101_120000" "$freeze_ts"
+    write_to_segment "fast" "19700101_120000" "999990|gtemp=50|ctemp=99.5"
+    touch_segment_mtime "fast" "19700101_120000" "$freeze_ts"
     analyze_thermal "$freeze_ts"
     assert_eq 3 "$SCORE_THERMAL" || { test_end; return 1; }
     assert_contains "$THERMAL_INFO" "CPU 99"
@@ -1731,7 +1601,7 @@ test_analyze_thermal_cpu() {
 test_analyze_nvme_ignores_cmdline() {
     test_start "analyze_nvme ignores kernel command line parameters"
     source_deps
-    write_to_segment "dmesg" "20250101_120000" "D: [0] Command line: BOOT_IMAGE=/vmlinuz nvme_core.default_ps_max_latency_us=0 amdgpu.lockup_timeout=10000"
+    write_to_segment "dmesg" "19700101_120000" "D: [0] Command line: BOOT_IMAGE=/vmlinuz nvme_core.default_ps_max_latency_us=0 amdgpu.lockup_timeout=10000"
     analyze_nvme 1000000
     assert_eq 0 "$SCORE_NVME"
     test_end
@@ -1740,7 +1610,7 @@ test_analyze_nvme_ignores_cmdline() {
 test_analyze_nvme_real_timeout() {
     test_start "analyze_nvme matches a real nvme timeout line"
     source_deps
-    write_to_segment "dmesg" "20250101_120000" "D: [5] nvme nvme0: I/O 123 QID 4 timeout, aborting"
+    write_to_segment "dmesg" "19700101_120000" "D: [5] nvme nvme0: I/O 123 QID 4 timeout, aborting"
     analyze_nvme 1000000
     assert_eq 3 "$SCORE_NVME"
     test_end
@@ -1750,10 +1620,10 @@ test_analyze_cpu_freq_newest_taint_across_segments() {
     test_start "analyze_cpu_freq reports the newest taint across two segments"
     source_deps
     local freeze_ts=1000000
-    write_to_segment "cpu" "20250101_110000" "999940|fmax=3000|nhi=1|boost=1|taint=0"
-    write_to_segment "cpu" "20250101_120000" "999990|fmax=3000|nhi=1|boost=1|taint=4096"
-    touch_segment_mtime "cpu" "20250101_110000" "999945"
-    touch_segment_mtime "cpu" "20250101_120000" "$freeze_ts"
+    write_to_segment "cpu" "19700101_110000" "999940|fmax=3000|nhi=1|boost=1|taint=0"
+    write_to_segment "cpu" "19700101_120000" "999990|fmax=3000|nhi=1|boost=1|taint=4096"
+    touch_segment_mtime "cpu" "19700101_110000" "999945"
+    touch_segment_mtime "cpu" "19700101_120000" "$freeze_ts"
     analyze_cpu_freq "$freeze_ts"
     assert_contains "$CPU_FREQ_INFO" "tainted=4096"
     test_end
@@ -1763,9 +1633,9 @@ test_analyze_process_triggers_ignores_post_freeze() {
     test_start "analyze_process_triggers ignores post-reboot processes"
     source_deps
     local freeze_ts=1000000
-    write_to_segment "fast" "20250101_120000" "999890|top3=100,old,5000;"
-    write_to_segment "fast" "20250101_120000" "1000100|top3=777,newproc,9000;"
-    touch_segment_mtime "fast" "20250101_120000" "1000100"
+    write_to_segment "fast" "19700101_120000" "999890|top3=100,old,5000;"
+    write_to_segment "fast" "19700101_120000" "1000100|top3=777,newproc,9000;"
+    touch_segment_mtime "fast" "19700101_120000" "1000100"
     analyze_process_triggers "$freeze_ts"
     assert_not_contains "$PROCESS_TRIGGER" "newproc" "post-freeze top-3 must not be reported"
     test_end
@@ -1775,11 +1645,11 @@ test_corrupt_segment_lines_do_not_abort() {
     test_start "torn/empty segment lines do not abort the analysis under set -eu"
     source_deps
     set -euo pipefail
-    write_to_segment "fast" "20250101_120000" ""
-    write_to_segment "fast" "20250101_120000" "17 x|psimf=1"
-    write_to_segment "fast" "20250101_120000" "garbage"
-    write_to_segment "fast" "20250101_120000" "999990|psimf=1.0|swapf=500|gtemp=40|ctemp=40|top3=1,a,1;"
-    touch_segment_mtime "fast" "20250101_120000" 1000000
+    write_to_segment "fast" "19700101_120000" ""
+    write_to_segment "fast" "19700101_120000" "17 x|psimf=1"
+    write_to_segment "fast" "19700101_120000" "garbage"
+    write_to_segment "fast" "19700101_120000" "999990|psimf=1.0|swapf=500|gtemp=40|ctemp=40|top3=1,a,1;"
+    touch_segment_mtime "fast" "19700101_120000" 1000000
     analyze_memory_pressure 1000000
     analyze_thermal 1000000
     analyze_process_triggers 1000000
@@ -1825,10 +1695,10 @@ test_crash_bundle_segments_used_when_pruned() {
     test_start "segment_files falls back to the session's crash bundle"
     source_deps
     ANALYZE_SESSION="boot_1000"
-    local b="$FD_ARCHIVE/crash_boot_1000_20250101_130000/segments"
+    local b="$FD_ARCHIVE/crash_boot_1000_19700101_130000/segments"
     mkdir -p "$b"
-    echo "D: x" > "$b/dmesg_20250101_120000.log"
-    touch -d "@1000000" "$b/dmesg_20250101_120000.log"
+    echo "D: x" > "$b/dmesg_19700101_120000.log"
+    touch -d "@1000000" "$b/dmesg_19700101_120000.log"
     local result
     result=$(segment_files dmesg 1000000 300)
     assert_contains "$result" "crash_boot_1000"
@@ -1839,8 +1709,8 @@ test_generate_report_sections_flags() {
     test_start "report: --memory-only keeps OOM, --gpu-only drops it, --quick drops excerpts"
     source_deps
     local freeze_ts=1000000 out="$_TEST_DIR/r.txt"
-    write_to_segment "heartbeat" "20250101_120000" "${freeze_ts} HEARTBEAT 1"
-    touch_segment_mtime "heartbeat" "20250101_120000" "$freeze_ts"
+    write_to_segment "heartbeat" "19700101_120000" "${freeze_ts} HEARTBEAT 1"
+    touch_segment_mtime "heartbeat" "19700101_120000" "$freeze_ts"
     sudo() { return 1; }
 
     MEMORY_ONLY=true; GPU_ONLY=false; QUICK_MODE=false
@@ -1878,8 +1748,8 @@ test_cli_boot_resolves_session() {
     local sid="${boot}_${start}"
     create_crashed_session_file "$sid" "$boot" "2024-01-01T00:00:00+00:00" "$(date -d "@1000400" --iso-8601=seconds)"
     mkdir -p "$FD_LOGS"
-    echo "${last}.5 HEARTBEAT 3" > "$FD_LOGS/heartbeat_20250101_120000.log"
-    touch -d "@$last" "$FD_LOGS/heartbeat_20250101_120000.log"
+    echo "${last}.5 HEARTBEAT 3" > "$FD_LOGS/heartbeat_19700101_120000.log"
+    touch -d "@$last" "$FD_LOGS/heartbeat_19700101_120000.log"
     # a newer heartbeat segment from "now" must not be picked
     echo "$(date +%s).1 HEARTBEAT 1" > "$FD_LOGS/heartbeat_20990101_120000.log"
     local out
@@ -1903,6 +1773,99 @@ test_dmesg_rcv_timestamp_preferred_and_stripped() {
     assert_contains "$result" "process 1" "rcv time inside window" || { test_end; return 1; }
     assert_not_contains "$result" "process 2" "rcv time after freeze" || { test_end; return 1; }
     assert_not_contains "$result" "@rcv=" "suffix stripped from evidence"
+    test_end
+}
+
+# ═══════════════════════════════════════════════════════════════════
+#  REGRESSIONS: final review (window-before-truncate, patterns, excerpts)
+# ═══════════════════════════════════════════════════════════════════
+test_grep_dmesg_window_before_tail() {
+    test_start "grep_dmesg: later matches cannot push in-window evidence out"
+    source_deps
+    local freeze_ts=1000000 i
+    write_to_segment "dmesg" "19700101_120000" "D: general protection fault early @rcv=$((freeze_ts - 10))"
+    touch_segment_mtime "dmesg" "19700101_120000" "$freeze_ts"
+    for i in $(seq 1 450); do
+        write_to_segment "dmesg" "19700101_130000" "D: general protection fault late @rcv=$((freeze_ts + 3000))"
+    done
+    touch_segment_mtime "dmesg" "19700101_130000" "$((freeze_ts + 3600))"
+    local r
+    r=$(grep_dmesg "general protection fault" "$freeze_ts")
+    assert_contains "$r" "early"
+    test_end
+}
+
+test_segment_files_skips_segments_after_freeze() {
+    test_start "segment_files excludes segments that start after the freeze"
+    source_deps
+    local freeze_ts=1000000
+    create_segment "gpu" "19700112_140000"      # 14:00:00 UTC = 1001600, after the freeze (13:46:40)
+    create_segment "gpu" "19700112_132000"      # 13:20:00 UTC = 1000000 - 1600, before it
+    touch -d "@$((freeze_ts + 10))" "$FD_LOGS/gpu_19700112_140000.log" "$FD_LOGS/gpu_19700112_132000.log"
+    local r
+    r=$(segment_files gpu "$freeze_ts" 900 6)
+    assert_contains "$r" "132000" || { test_end; return 1; }
+    assert_not_contains "$r" "140000" "post-freeze segment excluded"
+    test_end
+}
+
+test_kernel_fault_hard_lockup_and_rcu() {
+    test_start "analyze_kernel_faults: hard LOCKUP scores 4, RCU stall / hung task score 3"
+    source_deps
+    local freeze_ts=1000000
+    write_to_segment "dmesg" "19700101_120000" "D: [1.0] NMI watchdog: Watchdog detected hard LOCKUP on cpu 3 @rcv=$((freeze_ts - 5))"
+    touch_segment_mtime "dmesg" "19700101_120000" "$freeze_ts"
+    analyze_kernel_faults "$freeze_ts"
+    assert_eq 4 "$SCORE_KERNEL" "hard LOCKUP" || { test_end; return 1; }
+    rm -f "$FD_LOGS"/dmesg_*.log; reset_scores
+    write_to_segment "dmesg" "19700101_120000" "D: [1.0] rcu: INFO: rcu_sched detected stalls on CPUs/tasks: @rcv=$((freeze_ts - 5))"
+    touch_segment_mtime "dmesg" "19700101_120000" "$freeze_ts"
+    analyze_kernel_faults "$freeze_ts"
+    assert_eq 3 "$SCORE_KERNEL" "rcu stall" || { test_end; return 1; }
+    rm -f "$FD_LOGS"/dmesg_*.log; reset_scores
+    write_to_segment "dmesg" "19700101_120000" "D: [1.0] INFO: task kworker/0:1:55 blocked for more than 120 seconds. @rcv=$((freeze_ts - 5))"
+    touch_segment_mtime "dmesg" "19700101_120000" "$freeze_ts"
+    analyze_kernel_faults "$freeze_ts"
+    assert_eq 3 "$SCORE_KERNEL" "hung task"
+    test_end
+}
+
+test_kernel_command_line_excluded_any_case() {
+    test_start "'Kernel command line:' is never evidence (GPU and dmesg)"
+    source_deps
+    local freeze_ts=1000000
+    write_to_segment "dmesg" "19700101_120000" "D: [0.0] Kernel command line: BOOT_IMAGE=x amdgpu.reset_method=2 @rcv=$((freeze_ts - 5))"
+    touch_segment_mtime "dmesg" "19700101_120000" "$freeze_ts"
+    analyze_gpu "$freeze_ts"
+    assert_eq 0 "$SCORE_GPU"
+    test_end
+}
+
+test_excerpt_lines_bounded_by_timestamps() {
+    test_start "excerpt_lines drops recovery-boot lines sharing the crashed session's segment"
+    source_deps
+    local freeze_ts=1000000
+    ANALYZE_SESSION="bootx_999000"
+    local t
+    for t in 999990 999995 1000000 1000200 1000300; do
+        write_to_segment "heartbeat" "19700101_120000" "$t.0 hb"
+    done
+    touch_segment_mtime "heartbeat" "19700101_120000" "1000300"
+    local r
+    r=$(excerpt_lines heartbeat "$freeze_ts")
+    assert_contains "$r" "1000000.0" || { test_end; return 1; }
+    assert_not_contains "$r" "1000200.0" "recovery-boot line excluded"
+    test_end
+}
+
+test_find_freeze_time_uses_crash_bundle_heartbeat() {
+    test_start "find_freeze_time falls back to heartbeat copies in the crash bundle"
+    source_deps
+    local sid="bootx_999000"
+    FD_ARCHIVE="$TEST_DIR/archive"
+    mkdir -p "$FD_ARCHIVE/crash_${sid}_20260101/segments" "$FD_LOGS/sessions"
+    printf '999500.0 hb\n999900.5 hb\n' > "$FD_ARCHIVE/crash_${sid}_20260101/segments/heartbeat_19700112_134000.log"
+    assert_eq 999900 "$(find_freeze_time "$sid")"
     test_end
 }
 

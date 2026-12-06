@@ -502,4 +502,69 @@ FAKE
     test_end
 }
 
+# ── drop-ins, backups, dry-run persistence (final review) ────────
+
+test_dropin_override_is_detected_and_not_edited() {
+    test_start "a grub.d drop-in assigning the variable without self-reference is warned about"
+    setup_harden
+    write_grub 'GRUB_CMDLINE_LINUX_DEFAULT="quiet"'
+    mkdir -p "$FD_GRUB_FILE.d"
+    echo 'GRUB_CMDLINE_LINUX_DEFAULT="console=ttyS0"' > "$FD_GRUB_FILE.d/50-cloud.cfg"
+    local before dropin out rc=0
+    before=$(cat "$FD_GRUB_FILE"); dropin=$(cat "$FD_GRUB_FILE.d/50-cloud.cfg")
+    out=$(add_grub_params DEFAULT "t" "amdgpu.gpu_recovery=1" 2>&1 | strip_ansi) || rc=$?
+    assert_contains "$out" "50-cloud.cfg assigns GRUB_CMDLINE_LINUX_DEFAULT" || { test_end; return 1; }
+    assert_eq "$before" "$(cat "$FD_GRUB_FILE")" "main file untouched when the result would not be effective" || { test_end; return 1; }
+    assert_eq "$dropin" "$(cat "$FD_GRUB_FILE.d/50-cloud.cfg")" "drop-in never edited"
+    test_end
+}
+
+test_dropin_append_is_part_of_effective_value() {
+    test_start "a self-referencing drop-in is included in the effective cmdline"
+    setup_harden
+    write_grub 'GRUB_CMDLINE_LINUX_DEFAULT="quiet"'
+    mkdir -p "$FD_GRUB_FILE.d"
+    echo 'GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT crashkernel=256M"' > "$FD_GRUB_FILE.d/kdump.cfg"
+    grub_load
+    assert_eq "quiet crashkernel=256M" "$(grub_effective GRUB_CMDLINE_LINUX_DEFAULT)" || { test_end; return 1; }
+    local out
+    out=$(grub_dropin_warnings 2>&1)
+    assert_empty "$out" "append drop-ins need no warning"
+    test_end
+}
+
+test_backups_never_overwrite() {
+    test_start "two edits in the same second keep both backups, the first pristine"
+    setup_harden
+    write_grub 'GRUB_CMDLINE_LINUX_DEFAULT="quiet"'
+    local orig
+    orig=$(cat "$FD_GRUB_FILE")
+    add_grub_params DEFAULT "t" "amdgpu.gpu_recovery=1" >/dev/null
+    GRUB_BACKUP_DONE=false
+    add_grub_params DEFAULT "t" "processor.max_cstate=1" >/dev/null
+    local n first
+    n=$(ls "$H_DIR/etc"/grub.freeze-diag.* | wc -l)
+    assert_eq 2 "$n" "two distinct backups" || { test_end; return 1; }
+    first=$(ls "$H_DIR/etc"/grub.freeze-diag.* | sort | head -1)
+    assert_eq "$orig" "$(cat "$first")" "oldest backup is the original"
+    test_end
+}
+
+test_dry_run_requires_persisted_sysctl() {
+    test_start "--dry-run says fully hardened only when the sysctl file is persisted too"
+    setup_harden
+    write_grub 'GRUB_CMDLINE_LINUX_DEFAULT="amdgpu.lockup_timeout=10000 amdgpu.gpu_recovery=1 processor.max_cstate=1 idle=nomwait nvme_core.default_ps_max_latency_us=0 panic=10"'
+    local k
+    for k in softlockup_panic hardlockup_panic hung_task_panic panic_on_oops; do echo 1 > "$FD_PROC_SYS/kernel/$k"; done
+    echo 10 > "$FD_PROC_SYS/kernel/panic"
+    local out
+    out=$(dry_run 2>&1 | strip_ansi)
+    assert_not_contains "$out" "already fully hardened" || { test_end; return 1; }
+    assert_contains "$out" "not persisted" || { test_end; return 1; }
+    printf '%s\n' kernel.softlockup_panic=1 kernel.hardlockup_panic=1 kernel.hung_task_panic=1 kernel.panic_on_oops=1 kernel.panic=10 > "$FD_SYSCTL_FILE"
+    out=$(dry_run 2>&1 | strip_ansi)
+    assert_contains "$out" "already fully hardened"
+    test_end
+}
+
 run_tests "$0"

@@ -22,7 +22,7 @@
 #
 # Testing hooks (all default to the real system paths): FD_GRUB_FILE,
 # FD_SYSCTL_FILE, FD_SYSCTL_FILE_LEGACY, FD_SYSCTL_CONF, FD_PROC_SYS,
-# FD_PROC_CMDLINE, FD_BOOST_PATH, FD_BOOST_UNIT, FD_BOOST_STATE, FD_SYSTEMCTL,
+# FD_PROC_CMDLINE, FD_GRUB_DROPIN_DIR, FD_BOOST_PATH, FD_BOOST_UNIT, FD_BOOST_STATE, FD_SYSTEMCTL,
 # FD_SUDO (command prefix used for privileged operations; empty = run directly).
 
 # Strict mode only when executed; sourcing (tests) must not alter the caller.
@@ -55,6 +55,11 @@ cmd()  { echo -e "  ${BOLD}\$${NC} $*"; }
 
 # ---- Paths (overridable for tests) ----
 GRUB_FILE="${FD_GRUB_FILE:-/etc/default/grub}"
+# grub-mkconfig sources /etc/default/grub.d/*.cfg after the main file. When the
+# main file is overridden for tests, its sibling "<file>.d" is used by default.
+if [ -n "${FD_GRUB_DROPIN_DIR:-}" ]; then GRUB_DROPIN_DIR="$FD_GRUB_DROPIN_DIR"
+elif [ -n "${FD_GRUB_FILE:-}" ]; then GRUB_DROPIN_DIR="${FD_GRUB_FILE}.d"
+else GRUB_DROPIN_DIR="/etc/default/grub.d"; fi
 SYSCTL_FILE="${FD_SYSCTL_FILE:-/etc/sysctl.d/99-zz-freeze-diag.conf}"
 # Older releases wrote 99-freeze.conf, which sorts before Debian's
 # 99-sysctl.conf and was overridden by it; its entries are migrated.
@@ -72,6 +77,9 @@ GRUB_MANUAL=()          # params that could not be written (no /etc/default/grub
 SYSCTL_ENTRIES=()       # "key=value" entries to persist
 GRUB_BACKUP_DONE=false
 GRUB_LINES=()
+GRUB_DROPIN_LINES=()    # lines of the drop-in files, in grub-mkconfig order
+GRUB_DROPIN_FILES=()
+GRUB_DROPIN_WARNED=false
 
 # ---- Privilege helpers ----
 # FD_SUDO set (even empty) wins; root runs directly; everyone else uses sudo.
@@ -163,7 +171,19 @@ grub_parse_value() {
 # Load the GRUB file into GRUB_LINES. Returns 1 when absent/unreadable.
 grub_load() {
     GRUB_LINES=()
+    GRUB_DROPIN_LINES=()
+    GRUB_DROPIN_FILES=()
     [ -f "$GRUB_FILE" ] || return 1
+    local df
+    for df in "$GRUB_DROPIN_DIR"/*.cfg; do
+        [ -f "$df" ] || continue
+        GRUB_DROPIN_FILES+=("$df")
+        if [ -r "$df" ]; then
+            mapfile -t -O "${#GRUB_DROPIN_LINES[@]}" GRUB_DROPIN_LINES < "$df"
+        else
+            mapfile -t -O "${#GRUB_DROPIN_LINES[@]}" GRUB_DROPIN_LINES < <(run_root cat "$df")
+        fi
+    done
     if [ -r "$GRUB_FILE" ]; then
         mapfile -t GRUB_LINES < "$GRUB_FILE"
     else
@@ -195,8 +215,9 @@ grub_last_assign() {
 grub_effective() {
     local var="$1" acc="" i re c
     re="^[[:space:]]*(export[[:space:]]+)?${var}=(.*)\$"
-    for i in "${!GRUB_LINES[@]}"; do
-        [[ "${GRUB_LINES[i]}" =~ $re ]] || continue
+    local -a all=("${GRUB_LINES[@]}" "${GRUB_DROPIN_LINES[@]}")
+    for i in "${!all[@]}"; do
+        [[ "${all[i]}" =~ $re ]] || continue
         grub_parse_value "${BASH_REMATCH[2]}" || continue
         c="$G_CONTENT"
         c="${c//\$\{$var\}/$acc}"
@@ -204,6 +225,27 @@ grub_effective() {
         acc="$c"
     done
     printf '%s' "$acc"
+}
+
+# Warn (once per run) about drop-ins that assign a cmdline variable without
+# appending to its previous value: they silently discard everything set in the
+# main file, including the parameters this tool writes. Drop-ins are never edited.
+grub_dropin_warnings() {
+    [ "$GRUB_DROPIN_WARNED" = true ] && return 0
+    GRUB_DROPIN_WARNED=true
+    local df line var re
+    for df in "${GRUB_DROPIN_FILES[@]}"; do
+        while IFS= read -r line; do
+            for var in GRUB_CMDLINE_LINUX_DEFAULT GRUB_CMDLINE_LINUX; do
+                re="^[[:space:]]*(export[[:space:]]+)?${var}=(.*)\$"
+                [[ "$line" =~ $re ]] || continue
+                if [[ "${BASH_REMATCH[2]}" != *"\$${var}"* && "${BASH_REMATCH[2]}" != *"\${${var}}"* ]]; then
+                    warn "$df assigns ${var} without \$${var}: it overrides $GRUB_FILE, so parameters written there have no effect. Edit that drop-in (it is not modified by this tool)."
+                fi
+            done
+        done < "$df" 2>/dev/null || true
+    done
+    return 0
 }
 
 # Compat: effective cmdline of DEFAULT / LINUX straight from the file.
@@ -317,8 +359,12 @@ grub_token_safe() {
 
 grub_backup() {
     [ "$GRUB_BACKUP_DONE" = true ] && return 0
-    local backup="${GRUB_FILE}.freeze-diag.$(date +%Y%m%d-%H%M%S)"
-    if run_root cp -p "$GRUB_FILE" "$backup"; then
+    # Nanoseconds plus a counter: never overwrite an earlier (pristine) backup.
+    local backup n=0 stamp
+    stamp=$(date +%Y%m%d-%H%M%S.%N)
+    backup="${GRUB_FILE}.freeze-diag.${stamp}"
+    while [ -e "$backup" ]; do n=$((n + 1)); backup="${GRUB_FILE}.freeze-diag.${stamp}-$n"; done
+    if run_root cp -p -n "$GRUB_FILE" "$backup" && [ -e "$backup" ]; then
         ok "Backup: ${BOLD}$backup${NC}"
         GRUB_BACKUP_DONE=true
         return 0
@@ -372,7 +418,9 @@ add_grub_params() {
 
     info "Adding to ${BOLD}${target_var}${NC}: ${desc}"
 
-    if ! grub_load; then
+    if grub_load; then
+        grub_dropin_warnings
+    else
         warn "$GRUB_FILE not found (systemd-boot, kernelstub or another bootloader?)."
         info "Add these kernel parameters with your bootloader's own tooling: ${params[*]}"
         GRUB_MANUAL+=("${params[@]}")
@@ -413,7 +461,7 @@ add_grub_params() {
     # Verify the in-memory result before touching the file
     for p in "${params[@]}"; do
         if ! grub_param_effective "$p"; then
-            warn "Internal check failed for $p; $GRUB_FILE left untouched."
+            warn "Internal check failed for $p; $GRUB_FILE left untouched (a drop-in in $GRUB_DROPIN_DIR may override it)."
             return 1
         fi
     done
@@ -427,7 +475,7 @@ add_grub_params() {
     grub_load
     for p in "${params[@]}"; do
         if ! grub_param_effective "$p"; then
-            warn "After writing, ${p} is not effective in $GRUB_FILE; restore from the backup."
+            warn "After writing, ${p} is not effective in $GRUB_FILE (check drop-ins in $GRUB_DROPIN_DIR); restore from the backup."
             return 1
         fi
     done
@@ -581,7 +629,7 @@ HARDEN_GRUB_KEYS=(
 show_status() {
     header "System Hardening Status"
 
-    grub_load || true
+    grub_load && grub_dropin_warnings
     echo -e "${BOLD}Boot parameters (GRUB):${NC}"
     if [ -f "$GRUB_FILE" ]; then
         cmdline_status "DEFAULT" "GRUB_CMDLINE_LINUX_DEFAULT"
@@ -927,7 +975,7 @@ dry_run() {
     echo ""
 
     local has_changes=false
-    grub_load || true
+    grub_load && grub_dropin_warnings
 
     dry_param() {
         local p="$1" old
@@ -958,6 +1006,8 @@ dry_run() {
 
     echo -e "${BOLD}4. panic behavior${NC}"
     local key k v cur
+    local -A SYSCTL_PERSISTED=()
+    sysctl_read_file "$SYSCTL_FILE"
     for key in "kernel.softlockup_panic=1" "kernel.hardlockup_panic=1" "kernel.hung_task_panic=1" "kernel.panic_on_oops=1" "kernel.panic=10"; do
         k="${key%=*}"
         v="${key#*=}"
@@ -972,7 +1022,16 @@ dry_run() {
             warn "${BOLD}${k}${NC} = ${cur:-unreadable} → would set to ${v}"
             has_changes=true
         fi
+        # Live value alone is not enough: it is lost at reboot unless persisted.
+        if [ "${SYSCTL_PERSISTED[$k]:-}" != "$v" ]; then
+            warn "${BOLD}${k}=${v}${NC} not persisted in ${SYSCTL_FILE} → would be written"
+            has_changes=true
+        fi
     done
+    if [ -e "$SYSCTL_FILE_LEGACY" ]; then
+        warn "legacy ${SYSCTL_FILE_LEGACY} would be migrated and removed"
+        has_changes=true
+    fi
     dry_param "panic=10"
     echo ""
 
