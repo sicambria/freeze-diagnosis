@@ -626,10 +626,10 @@ test_integration_analyzer_cli_arg_parsing() {
 
     local SCRIPT_DIR="$(dirname "$0")/.."
 
-    # --session requires an argument and exits 1 when no sessions found (that's fine)
+    # --session with an unknown id exits 1 with a clear "No session recorded" message
     local session_output
     session_output=$(bash "$SCRIPT_DIR/diag-analyze.sh" --session "nonexistent-session-id-12345" 2>&1 || true)
-    assert_contains "$session_output" "No heartbeat" "should mention no heartbeat logs" || return 1
+    assert_contains "$session_output" "No session recorded" "should report unknown session" || return 1
 
     local unknown_output
     unknown_output=$(bash "$SCRIPT_DIR/diag-analyze.sh" --nonexistent 2>&1 || true)

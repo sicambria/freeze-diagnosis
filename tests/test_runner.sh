@@ -283,7 +283,7 @@ run_tests() {
     # Exclude harness helpers that merely share the test_ prefix.
     funcs=$(declare -F | awk '{print $3}' | grep -E '^test_' \
         | grep -vxE 'test_start|test_end|test_skip' | sort || true)
-    local func td rc
+    local func td _rt_rc
     for func in $funcs; do
         [ -n "$filter" ] && [[ "$func" != *"$filter"* ]] && continue
         total=$((total + 1))
@@ -291,24 +291,25 @@ run_tests() {
         (
             TEST_DIR="$td"
             mock_setup || exit 1
-            rc=0
-            "$func" || rc=$?
-            if [ "${_ASSERT_FAILED:-0}" -ne 0 ] && [ "$rc" -eq 0 ]; then rc=1; fi
+            # _rt_rc: tests may assign a global "rc" (e.g. run_helper); keep the runner's status separate.
+            _rt_rc=0
+            "$func" || _rt_rc=$?
+            if [ "${_ASSERT_FAILED:-0}" -ne 0 ] && [ "$_rt_rc" -eq 0 ]; then _rt_rc=1; fi
             if [ -n "$CURRENT_TEST" ]; then
                 # test returned without calling test_end: report it here
-                (exit "$rc"); test_end || rc=$?
-            elif [ "${_RESULT_REPORTED:-0}" -eq 0 ] && [ "$rc" -ne 0 ] && [ "$rc" -ne 77 ]; then
-                echo -e "  ${RED}FAIL${NC} $func (no result line; exit $rc)"
+                (exit "$_rt_rc"); test_end || _rt_rc=$?
+            elif [ "${_RESULT_REPORTED:-0}" -eq 0 ] && [ "$_rt_rc" -ne 0 ] && [ "$_rt_rc" -ne 77 ]; then
+                echo -e "  ${RED}FAIL${NC} $func (no result line; exit $_rt_rc)"
             fi
-            exit "$rc"
+            exit "$_rt_rc"
         )
-        rc=$?
+        _rt_rc=$?
         # Teardown regardless of what the test did to its EXIT trap.
         if [ -n "$td" ] && [ -d "$td" ]; then
             chmod -R u+rwX "$td" 2>/dev/null || true
             rm -rf "$td" 2>/dev/null || true
         fi
-        case $rc in
+        case $_rt_rc in
             0) passed=$((passed + 1)) ;;
             77) skipped=$((skipped + 1)) ;;
             *) failed=$((failed + 1)) ;;
