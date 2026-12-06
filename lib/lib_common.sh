@@ -114,14 +114,38 @@ cleanup_old_segments() {
 
 # ---- Global size check and prune ----
 SIZE_PRUNE_LOCK="$FD_PID_DIR/freeze-diag-prune.lock"
+PRUNE_RUN_LOCK="$FD_PID_DIR/freeze-diag-prune-run.lock"
+PRUNE_STAMP="$FD_PID_DIR/freeze-diag-prune.stamp"
 
-# Run retention + size pruning in the background, detached from the
-# collector's instance lock (fd 200) so a lingering prune job can never keep
-# a dead collector's lock held and block its restart.
-# prune_async <stream>
+# Retention + size pruning, throttled: every collector asks, but at most one
+# run per FD_PRUNE_INTERVAL (default 10 min) happens, and only one runner at a
+# time (flock). The cheap pre-check below uses only bash builtins, so a
+# throttled call costs no process. The run is detached from the collector's
+# instance lock (fd 200) so a lingering prune job can never keep a dead
+# collector's lock held and block its restart.
+# prune_async <stream>   (the stream argument is kept for callers; pruning
+# covers all streams in one find, so scanning cost is paid once per interval)
 prune_async() {
-    local stream="$1"
-    ( cleanup_old_segments "$stream"; size_check_and_prune ) 200>&- &
+    local last=0 now
+    printf -v now '%(%s)T' -1
+    [ -r "$PRUNE_STAMP" ] && read -r last < "$PRUNE_STAMP" 2>/dev/null
+    [[ "$last" =~ ^[0-9]+$ ]] || last=0
+    [ $((now - last)) -ge "${FD_PRUNE_INTERVAL:-600}" ] || return 0
+    ( prune_once ) 200>&- &
+}
+
+# Single-runner body of prune_async (also callable directly).
+prune_once() {
+    local last=0 now
+    { exec 202>"$PRUNE_RUN_LOCK"; } 2>/dev/null || return 0
+    flock -n 202 2>/dev/null || return 0
+    printf -v now '%(%s)T' -1
+    [ -r "$PRUNE_STAMP" ] && read -r last < "$PRUNE_STAMP" 2>/dev/null
+    [[ "$last" =~ ^[0-9]+$ ]] || last=0
+    [ $((now - last)) -ge "${FD_PRUNE_INTERVAL:-600}" ] || return 0
+    printf '%s\n' "$now" > "$PRUNE_STAMP" 2>/dev/null || true
+    cleanup_old_segments "*"
+    size_check_and_prune
 }
 
 size_check_and_prune() {
@@ -180,7 +204,12 @@ proc_fd_stats() {
 # ---- Per-process info ----
 proc_info() {
     local pid="$1" fields="${2:-state,rss,vsz,pcpu,pmem,nlwp,etime}"
-    ps -p "$pid" -o "$fields" --no-headers 2>/dev/null | awk '{$1=$1};1'
+    local out
+    local -a arr
+    out=$(ps -p "$pid" -o "$fields" --no-headers 2>/dev/null) || return 0
+    # Collapse whitespace with read -a (no awk subprocess)
+    read -r -a arr <<< "$out"
+    echo "${arr[*]}"
 }
 
 # ---- Safe numeric read from sysfs / procfs ----
@@ -237,26 +266,6 @@ fd_resolve_hwmons() {
     export FD_CPU_HWMON_PATH FD_AMDGPU_HWMON_PATH FD_NVME_HWMON_PATH
 }
 
-# ---- is_running check via PID file ----
-# is_running <pidfile> [cmdline-substring]
-# With the optional second argument the process must also have that string in
-# its command line, so a recycled PID (an unrelated process that inherited the
-# number of a SIGKILLed collector) is not mistaken for the collector.
-is_running() {
-    local pidfile="$1" match="${2:-}"
-    [ -f "$pidfile" ] || return 1
-    local pid
-    pid=$(cat "$pidfile" 2>/dev/null)
-    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
-    kill -0 "$pid" 2>/dev/null || return 1
-    if [ -n "$match" ]; then
-        local cmd
-        cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null) || return 1
-        [[ "$cmd" == *"$match"* ]] || return 1
-    fi
-    return 0
-}
-
 # ---- Write PID file ----
 write_pidfile() {
     local pidfile="$1"
@@ -282,8 +291,11 @@ trap_exit_handler() {
 # ---- Collector signal handling ----
 # install_collector_traps <stream> <pidfile> [extra_cleanup_function]
 # EXIT: remove pidfile, log the real exit code, run the optional extra
-# cleanup. TERM/INT: exit (143/130) so the EXIT trap runs and the collector
-# actually stops (a trap that merely runs a handler resumes the loop).
+# cleanup. TERM (the stop signal): exit 143 so the EXIT trap runs and the
+# collector actually stops (a trap that merely runs a handler resumes the
+# loop). INT is trapped too, but collectors started in the background by a
+# non-interactive shell inherit SIGINT as ignored, and bash cannot trap or
+# reset a signal ignored on entry: there INT is a no-op, so always stop with TERM.
 FD_SLEEP_PID=""
 _fd_exit_trap() {
     local rc=$?

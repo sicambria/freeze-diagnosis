@@ -354,40 +354,6 @@ test_fd_resolve_hwmons_manual_valid() {
     test_end
 }
 
-test_is_running_missing() {
-    test_start "is_running returns 1 for missing pidfile"
-    local __FD_LOGS="$FD_LOGS"
-    source "$FD_LIB/lib_common.sh"
-    local rc
-    is_running "$FD_PID_DIR/nonexistent.pid"; rc=$?
-    assert_eq 1 $rc "missing pidfile should return 1"
-    test_end
-}
-
-test_is_running_dead() {
-    test_start "is_running returns 1 for dead pid"
-    local __FD_LOGS="$FD_LOGS"
-    source "$FD_LIB/lib_common.sh"
-    local pf="$FD_PID_DIR/dead.pid"
-    echo "99999999" > "$pf"
-    local rc
-    is_running "$pf"; rc=$?
-    assert_eq 1 $rc "dead pid should return 1"
-    test_end
-}
-
-test_is_running_alive() {
-    test_start "is_running returns 0 for alive pid"
-    local __FD_LOGS="$FD_LOGS"
-    source "$FD_LIB/lib_common.sh"
-    local pf="$FD_PID_DIR/alive.pid"
-    echo "$$" > "$pf"
-    local rc
-    is_running "$pf"; rc=$?
-    assert_eq 0 $rc "alive pid should return 0"
-    test_end
-}
-
 test_write_pidfile() {
     test_start "write_pidfile writes current PID"
     local __FD_LOGS="$FD_LOGS"
@@ -1037,22 +1003,6 @@ test_session_id_to_boot_generic() {
     test_end
 }
 
-test_is_running_pid_reuse_check() {
-    test_start "is_running with a name match rejects an unrelated live pid"
-    local __FD_LOGS="$FD_LOGS"
-    source "$FD_LIB/lib_common.sh"
-    local pf="$FD_PID_DIR/reuse.pid" rc=0
-    echo "$$" > "$pf"
-    is_running "$pf" || rc=1                              # plain: alive
-    is_running "$pf" "no-such-collector-name-xyz" && rc=1 # cmdline mismatch
-    # matching cmdline (this test shell is a bash running this file)
-    is_running "$pf" "bash" || rc=1
-    echo "not-a-number" > "$pf"
-    is_running "$pf" && rc=1
-    [ "$rc" -eq 0 ]
-    test_end
-}
-
 test_trap_exit_handler_explicit_code() {
     test_start "trap_exit_handler logs the explicit exit code argument"
     local __FD_LOGS="$FD_LOGS"
@@ -1262,14 +1212,32 @@ test_session_marker_atomic_and_complete() {
 }
 
 test_conf_pid_dir_default_is_private() {
-    test_start "diag.conf default FD_PID_DIR is under XDG_RUNTIME_DIR (or per-uid dir)"
-    local rc=0 out
+    test_start "diag.conf default FD_PID_DIR ignores XDG_RUNTIME_DIR (per-uid, same for every launcher)"
+    local rc=0 out out2 expect
     out=$(env -u FD_PID_DIR -u FD_LOGS XDG_RUNTIME_DIR=/run/user/4242 FD_ROOT="$TEST_DIR/r" \
         bash -c 'source "$1"; echo "$FD_PID_DIR"' _ "$(dirname "$0")/../diag.conf")
-    assert_eq "/run/user/4242" "$out" "uses XDG_RUNTIME_DIR" || rc=1
-    out=$(env -u FD_PID_DIR -u FD_LOGS -u XDG_RUNTIME_DIR FD_ROOT="$TEST_DIR/r" \
+    out2=$(env -u FD_PID_DIR -u FD_LOGS -u XDG_RUNTIME_DIR FD_ROOT="$TEST_DIR/r" \
         bash -c 'source "$1"; echo "$FD_PID_DIR"' _ "$(dirname "$0")/../diag.conf")
-    assert_eq "/tmp/freeze-diag-$(id -u)" "$out" "per-uid fallback, never bare /tmp" || rc=1
+    assert_eq "$out2" "$out" "XDG_RUNTIME_DIR does not change the default" || rc=1
+    if [ -d "/run/user/$(id -u)" ] && [ -O "/run/user/$(id -u)" ]; then
+        expect="/run/user/$(id -u)"
+    else
+        expect="/tmp/freeze-diag-$(id -u)"
+    fi
+    assert_eq "$expect" "$out" "owned /run/user/UID, else per-uid /tmp dir (never bare /tmp)" || rc=1
+    out=$(env -u FD_LOGS FD_PID_DIR="$TEST_DIR/explicit" FD_ROOT="$TEST_DIR/r" \
+        bash -c 'source "$1"; echo "$FD_PID_DIR"' _ "$(dirname "$0")/../diag.conf")
+    assert_eq "$TEST_DIR/explicit" "$out" "explicit FD_PID_DIR wins" || rc=1
+    [ "$rc" -eq 0 ]
+    test_end
+}
+
+test_conf_env_values_win() {
+    test_start "diag.conf tunables keep values already in the environment (test mocks)"
+    local rc=0 out
+    out=$(env -u FD_LOGS FD_DMESG_CMD=mock-dmesg FD_TARGETS="a b" FD_PSTORE_DUMP_BIN=/x FD_ROOT="$TEST_DIR/r" \
+        bash -c 'source "$1"; echo "$FD_DMESG_CMD|$FD_TARGETS|$FD_PSTORE_DUMP_BIN"' _ "$(dirname "$0")/../diag.conf")
+    assert_eq "mock-dmesg|a b|/x" "$out" "environment wins" || rc=1
     [ "$rc" -eq 0 ]
     test_end
 }
@@ -1277,8 +1245,26 @@ test_conf_pid_dir_default_is_private() {
 test_conf_sudo_commands_are_pinned() {
     test_start "diag.conf privileged commands are sudo -n with exact absolute args"
     local rc=0 out
-    out=$(env -u FD_LOGS FD_ROOT="$TEST_DIR/r" bash -c 'source "$1"; echo "$FD_DMESG_CMD|$FD_DMESG_PROBE_CMD|$FD_JOURNAL_CMD|$FD_AMDGPU_DEBUG_MASK_CMD"' _ "$(dirname "$0")/../diag.conf")
+    out=$(env -u FD_LOGS -u FD_DMESG_CMD -u FD_DMESG_PROBE_CMD -u FD_JOURNAL_CMD -u FD_AMDGPU_DEBUG_MASK_CMD FD_ROOT="$TEST_DIR/r" bash -c 'source "$1"; echo "$FD_DMESG_CMD|$FD_DMESG_PROBE_CMD|$FD_JOURNAL_CMD|$FD_AMDGPU_DEBUG_MASK_CMD"' _ "$(dirname "$0")/../diag.conf")
     assert_eq "sudo -n /usr/bin/dmesg -w --time-format iso|sudo -n /usr/bin/dmesg --time-format iso|sudo -n /usr/bin/journalctl -f -p warn --no-pager -o short-iso|sudo -n /usr/bin/tee /sys/module/amdgpu/parameters/debug_mask" "$out" "exact sudoers-matching commands" || rc=1
+    [ "$rc" -eq 0 ]
+    test_end
+}
+
+test_prune_async_is_throttled() {
+    test_start "prune_async runs at most once per FD_PRUNE_INTERVAL"
+    local rc=0
+    source "$FD_LIB/lib_common.sh"
+    PRUNE_STAMP="$TEST_DIR/prune.stamp"; PRUNE_RUN_LOCK="$TEST_DIR/prune-run.lock"
+    FD_PRUNE_INTERVAL=600
+    local old="$FD_LOGS/stream_20200101_000000.log"
+    mkdir -p "$FD_LOGS"; : > "$old"; touch -d '2000-01-01' "$old"
+    printf '%s\n' "$(date +%s)" > "$PRUNE_STAMP"
+    prune_async stream; wait
+    [ -e "$old" ] || { echo "pruned despite fresh stamp" >&2; rc=1; }
+    printf '%s\n' "$(( $(date +%s) - 700 ))" > "$PRUNE_STAMP"
+    prune_async stream; wait
+    [ ! -e "$old" ] || { echo "not pruned despite stale stamp" >&2; rc=1; }
     [ "$rc" -eq 0 ]
     test_end
 }

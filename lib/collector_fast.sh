@@ -122,10 +122,14 @@ fast_step() {
     local top_procs
     top_procs=$(top3_by_rss)
 
-    # Running / blocked counts (single ps call, awk counts both)
-    local r_count d_count
-    read -r r_count d_count < <(ps -eo state --no-headers 2>/dev/null | awk '/^R/{r++} /^D/{d++} END{print r+0, d+0}')
-    r_count=${r_count:-0}; d_count=${d_count:-0}
+    # Running / blocked counts (single ps call, counted in bash: no awk)
+    local r_count=0 d_count=0 pstate
+    while read -r pstate; do
+        case "$pstate" in
+            R*) r_count=$((r_count + 1)) ;;
+            D*) d_count=$((d_count + 1)) ;;
+        esac
+    done < <(ps -eo state= 2>/dev/null)
 
     # Display server (cached PID to avoid pgrep every cycle)
     local xorg_pid xorg_info xrss xcpu xetime xorg_up
@@ -145,8 +149,10 @@ fast_step() {
     fi
 
     # Sessions
-    local session_count
-    session_count=$(loginctl list-sessions --no-legend 2>/dev/null | wc -l || echo 0)
+    local session_count=0 _sess
+    while read -r _sess; do
+        [ -n "$_sess" ] && session_count=$((session_count + 1))
+    done < <(loginctl list-sessions --no-legend 2>/dev/null)
 
     local line
     line="$now|psic=$psi_cpu|psim=$psi_mem_some|psimf=$psi_mem_full|psii=$psi_io|"
@@ -176,7 +182,7 @@ main() {
     open_segment "$STREAM" "$SEGMENT"
     LAST_OOM=$(read_oom_kill)
     while true; do
-        fast_step
+        fast_step 200>&-
         fd_sleep "$INTERVAL"
     done
 }
