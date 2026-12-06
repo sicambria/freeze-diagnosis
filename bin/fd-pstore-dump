@@ -17,6 +17,12 @@
 #   <dest-dir> must exist, be a real directory (not a symlink), and be
 #   owned by the invoking user. Records land in <dest-dir>/pstore.XXXXXX/.
 
+# Fixed PATH before ANY external command: the caller's PATH must never
+# decide which binary a root process runs (root-ness is judged with bash's
+# $EUID builtin below, never with an external `id`).
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
 set -euo pipefail
 
 die() { echo "fd-pstore-dump: $*" >&2; exit 1; }
@@ -29,9 +35,8 @@ SETPRIV=/usr/bin/setpriv
 TAR=/usr/bin/tar
 LS=/usr/bin/ls
 
-if [ "$(id -u)" -eq 0 ]; then
-    PATH=/usr/sbin:/usr/bin:/sbin:/bin
-    export PATH
+if [ "$EUID" -eq 0 ]; then
+    :   # production: constants above stay fixed
 elif [ "${FD_PSTORE_TEST:-}" = "1" ]; then
     # Test seam: unprivileged only. A root process ignores all of these.
     [ -z "${FD_PSTORE_SRCS:-}" ] || IFS=: read -r -a PSTORE_SRCS <<< "$FD_PSTORE_SRCS"
@@ -57,11 +62,11 @@ case "$DEST" in
     */..|*/../*|*$'\n'*) die "dest must not contain '..' or newlines" ;;
 esac
 
-[ ! -L "$DEST" ] || die "dest must not be a symlink"
-[ -e "$DEST" ] || die "dest does not exist"
-[ -d "$DEST" ] || die "dest is not a directory"
-[ "$(stat -c %u -- "$DEST")" = "$CALLER_UID" ] \
-    || die "dest must be owned by the invoking user (uid $CALLER_UID)"
+# One generic refusal for every failure: root must not reveal whether a path
+# exists, is a directory or who owns it (information leak into root-only dirs).
+DEST_REFUSAL="dest must be an existing real directory (not a symlink) owned by the invoking user"
+[ ! -L "$DEST" ] && [ -d "$DEST" ] || die "$DEST_REFUSAL"
+[ "$(stat -c %u -- "$DEST" 2>/dev/null)" = "$CALLER_UID" ] || die "$DEST_REFUSAL"
 
 [ -x "$SETPRIV" ] || die "setpriv not available ($SETPRIV); install util-linux"
 [ -x "$TAR" ] || die "tar not available ($TAR)"

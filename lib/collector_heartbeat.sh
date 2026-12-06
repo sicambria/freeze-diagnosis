@@ -42,7 +42,7 @@ main() {
 
     open_segment "$STREAM" "$SEGMENT"
     while true; do
-        heartbeat_step
+        heartbeat_step 200>&-
         fd_sleep "$INTERVAL"
     done
 }

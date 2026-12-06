@@ -128,7 +128,7 @@ test_nonexistent_dest() {
     test_start "refuses a non-existent dest"
     run_helper "" "$TEST_DIR/nope"
     assert_eq 1 "$rc" "exit 1" || { test_end; return 1; }
-    assert_contains "$output" "does not exist" || { test_end; return 1; }
+    assert_contains "$output" "existing real directory" || { test_end; return 1; }
     test_end
 }
 
@@ -137,7 +137,7 @@ test_file_dest() {
     echo x > "$TEST_DIR/afile"
     run_helper "" "$TEST_DIR/afile"
     assert_eq 1 "$rc" "exit 1" || { test_end; return 1; }
-    assert_contains "$output" "not a directory" || { test_end; return 1; }
+    assert_contains "$output" "existing real directory" || { test_end; return 1; }
     test_end
 }
 
@@ -147,7 +147,7 @@ test_symlink_dest() {
     ln -s "$TEST_DIR/real_dest" "$TEST_DIR/link_dest"
     run_helper "" "$TEST_DIR/link_dest"
     assert_eq 1 "$rc" "exit 1" || { test_end; return 1; }
-    assert_contains "$output" "symlink" || { test_end; return 1; }
+    assert_contains "$output" "not a symlink" || { test_end; return 1; }
     assert_eq 0 "$(ls -A "$TEST_DIR/real_dest" | wc -l)" "nothing written through link" || { test_end; return 1; }
     test_end
 }
@@ -280,6 +280,17 @@ test_attack_symlinked_source_dir() {
 test_real_setpriv_present() {
     test_start "util-linux setpriv exists (production dependency)"
     [ -x /usr/bin/setpriv ] || { test_end; return 77; }
+    test_end
+}
+
+test_no_external_command_before_path_reset() {
+    test_start "helper fixes PATH first and never uses external id for root detection"
+    local script; script="$(dirname "$0")/../bin/fd-pstore-dump"
+    local first_path
+    first_path=$(grep -n '^PATH=' "$script" | head -1 | cut -d: -f1)
+    [ -n "$first_path" ] || { echo "no PATH reset" >&2; test_end; return 1; }
+    ! grep -q '\$(id ' "$script" || { echo "external id used" >&2; test_end; return 1; }
+    ! sed -n "1,$((first_path - 1))p" "$script" | grep -vE '^(#|$)' | grep -q . || { echo "code before PATH" >&2; test_end; return 1; }
     test_end
 }
 

@@ -52,7 +52,7 @@ detailed_step() {
 
         echo "--- SLABINFO (top 20) ---"
         if [ -r /proc/slabinfo ]; then
-            sort -t: -k2 -rn /proc/slabinfo 2>/dev/null | head -22
+            { head -2 /proc/slabinfo; tail -n +3 /proc/slabinfo | sort -k3,3 -rn | head -20; } 2>/dev/null
         else
             echo "N/A (/proc/slabinfo is root-only)"
         fi
@@ -129,7 +129,7 @@ main() {
 
     open_segment "$STREAM" "$SEGMENT"
     while true; do
-        detailed_step
+        detailed_step 200>&-
         fd_sleep "$INTERVAL"
     done
 }

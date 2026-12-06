@@ -32,10 +32,26 @@ for f in "${FILES[@]}"; do
     filtered+=("$f")
 done
 
-# is_self FILE: true for this script (its regexes would self-match).
-is_self() {
-    [[ "$1" == tests/check-sensitive.sh || "$1" == */tests/check-sensitive.sh ]]
-}
+# This script is scanned like every other file, except that lines carrying the
+# marker comment "scanner-pattern" (the regex definitions below, which would
+# otherwise match themselves) are blanked in a temporary copy first. A token
+# or username added anywhere else in this file is still caught. Line numbers
+# are preserved.
+scan_dir=$(mktemp -d)
+trap 'rm -f "$tmpfile"; rm -rf "$scan_dir"' EXIT
+declare -A scan_of
+n=0
+for f in "${filtered[@]}"; do
+    if [[ "$f" == tests/check-sensitive.sh || "$f" == */tests/check-sensitive.sh ]]; then
+        n=$((n + 1))
+        sed 's/^.*scanner-pattern.*$//' -- "$f" > "$scan_dir/self$n"
+        scan_of[$f]="$scan_dir/self$n"
+    fi
+done
+# real_path FILE -> path to hand to grep
+real_path() { echo "${scan_of[$1]:-$1}"; }
+# relabel FILE TEXT -> TEXT with the temp-copy path mapped back to FILE
+relabel() { local sp; sp=$(real_path "$1"); echo "${2//"$sp:"/"$1:"}"; }
 
 # check_pattern LABEL REGEX [SEVERITY] [GREP_FLAGS] [EXCLUDE_REGEX]
 #   GREP_FLAGS defaults to -E; pass -iE for case-insensitive matching.
@@ -53,13 +69,13 @@ check_pattern() {
     local matches
 
     for f in "${filtered[@]}"; do
-        is_self "$f" && continue
         if [ -n "$exclude" ]; then
-            matches=$(grep -nHIo"${flags#-}" -e "$pattern" -- "$f" 2>/dev/null | grep -vE -- "$exclude" || true)
+            matches=$(grep -nHIo"${flags#-}" -e "$pattern" -- "$(real_path "$f")" 2>/dev/null | grep -vE -- "$exclude" || true)
         else
-            matches=$(grep -nHI"${flags#-}" -e "$pattern" -- "$f" 2>/dev/null || true)
+            matches=$(grep -nHI"${flags#-}" -e "$pattern" -- "$(real_path "$f")" 2>/dev/null || true)
         fi
         if [ -n "$matches" ]; then
+            matches=$(relabel "$f" "$matches")
             echo -e "${RED}[${severity}] ${label}${NC}"
             echo "$matches" | while IFS= read -r line; do
                 echo "   $line"
@@ -73,27 +89,32 @@ echo "=== Sensitive data scan ==="
 echo ""
 
 # ---- UUID / boot IDs ----
+PAT_UUID='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'  # scanner-pattern
 check_pattern \
     "UUID / boot ID (kernel boot_id, looks like a machine identifier)" \
-    '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' \
+    "$PAT_UUID" \
     HIGH -iE
 
 # ---- MAC addresses ----
+PAT_MAC='([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}'  # scanner-pattern
 check_pattern \
     "MAC address" \
-    '([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}'
+    "$PAT_MAC"
 
 # ---- Public IPv4 (exclude private ranges, loopback, docs) ----
+PAT_IPV4='([0-9]{1,3}\.){3}[0-9]{1,3}'  # scanner-pattern
+PAT_IPV4_OK=':(0\.|10\.|127\.|169\.254\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.|192\.0\.2\.|198\.51\.100\.|203\.0\.113\.|255\.)'  # scanner-pattern
 check_pattern \
     "Public IPv4 address" \
-    '([0-9]{1,3}\.){3}[0-9]{1,3}' \
+    "$PAT_IPV4" \
     "MEDIUM" -E \
-    ':(0\.|10\.|127\.|169\.254\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.|192\.0\.2\.|198\.51\.100\.|203\.0\.113\.|255\.)'
+    "$PAT_IPV4_OK"
 
 # ---- IPv6 (public-looking) ----
+PAT_IPV6='([0-9a-fA-F]{1,4}:){3,7}[0-9a-fA-F]{1,4}'  # scanner-pattern
 check_pattern \
     "IPv6 address" \
-    '([0-9a-fA-F]{1,4}:){3,7}[0-9a-fA-F]{1,4}' \
+    "$PAT_IPV6" \
     "MEDIUM"
 
 # ---- Real usernames (from /etc/passwd, but skip known-safe tokens) ----
@@ -104,9 +125,9 @@ if [ -r /etc/passwd ]; then
         [ "$user" = "nobody" ] && continue
         [ ${#user} -lt 4 ] && continue  # skip short names (too many false positives)
         for f in "${filtered[@]}"; do
-            is_self "$f" && continue
-            matches=$(grep -nHIE -e "(^|[^a-zA-Z0-9_.-])${user}([^a-zA-Z0-9_.-]|\$)" -- "$f" 2>/dev/null || true)
+            matches=$(grep -nHIE -e "(^|[^a-zA-Z0-9_.-])${user}([^a-zA-Z0-9_.-]|\$)" -- "$(real_path "$f")" 2>/dev/null || true)
             if [ -n "$matches" ]; then
+                matches=$(relabel "$f" "$matches")
                 echo -e "${RED}[HIGH] Real local username '${user}' found${NC}"
                 echo "$matches" | while IFS= read -r line; do
                     echo "   $line"
@@ -118,33 +139,39 @@ if [ -r /etc/passwd ]; then
 fi
 
 # ---- SSH private keys ----
+PAT_SSHKEY='BEGIN (RSA|DSA|EC|OPENSSH) PRIVATE KEY'  # scanner-pattern
 check_pattern \
     "SSH private key" \
-    'BEGIN (RSA|DSA|EC|OPENSSH) PRIVATE KEY'
+    "$PAT_SSHKEY"
 
 # ---- API keys / tokens (common patterns) ----
+PAT_APIKEY='[a-z0-9_]*(token|key|secret|password)[a-z0-9_]*["'"'"']?\s*[:=]\s*["'"'"']?[A-Za-z0-9+/=_-]{20,}'  # scanner-pattern
 check_pattern \
     "Possible API key/token (hex string >= 32 chars as a value)" \
-    '[a-z0-9_]*(token|key|secret|password)[a-z0-9_]*["'"'"']?\s*[:=]\s*["'"'"']?[A-Za-z0-9+/=_-]{20,}' \
+    "$PAT_APIKEY" \
     HIGH -iE
 
 # ---- Well-known credential prefixes ----
+PAT_PROVIDER='(gh[pousr]_|github_pat_)[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|xox[abeoprs]-[A-Za-z0-9-]{10,}'  # scanner-pattern
+PAT_AWS='(AKIA|ASIA)[0-9A-Z]{16}'  # scanner-pattern
 check_pattern \
     "Provider token (GitHub/OpenAI/Slack style prefix)" \
-    '(gh[pousr]_|github_pat_)[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|xox[abeoprs]-[A-Za-z0-9-]{10,}'
+    "$PAT_PROVIDER"
 check_pattern \
     "AWS access key ID" \
-    '(AKIA|ASIA)[0-9A-Z]{16}'
+    "$PAT_AWS"
 
 # ---- GPG private keys ----
+PAT_GPG='BEGIN PGP PRIVATE KEY BLOCK'  # scanner-pattern
 check_pattern \
     "GPG private key" \
-    'BEGIN PGP PRIVATE KEY BLOCK'
+    "$PAT_GPG"
 
 # ---- JWT tokens ----
+PAT_JWT='eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}'  # scanner-pattern
 check_pattern \
     "JWT token" \
-    'eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}'
+    "$PAT_JWT"
 
 echo ""
 if [ $found -eq 0 ]; then

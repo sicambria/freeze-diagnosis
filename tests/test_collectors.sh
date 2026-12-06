@@ -452,7 +452,7 @@ test_collector_dmesg_stream_reader_rotates_segments() {
     local rc=0
     SEGMENT=1
     { echo "2026-01-01T00:00:00,000001+00:00 first"; sleep 1.2; echo "2026-01-01T00:00:01,000001+00:00 second"; sleep 1.1; echo "2026-01-01T00:00:02,000001+00:00 third"; } \
-        | stream_reader D ""
+        | stream_reader D bootT
     local n; n=$(ls "$FD_LOGS"/dmesg_*.log | wc -l)
     [ "$n" -ge 3 ] || { echo "expected >=3 segment files, got $n" >&2; rc=1; }
     local f_first; f_first=$(grep -l " first @rcv=" "$FD_LOGS"/dmesg_*.log)
@@ -466,8 +466,8 @@ test_collector_dmesg_stream_reader_receipt_time() {
     test_start "dmesg: lines are tagged and carry a dot-decimal receipt time"
     source "$REPO_LIB/collector_dmesg.sh"
     local rc=0
-    printf '%s\n' "2026-01-01T00:00:00,000001+00:00 kernel: oops" | stream_reader D ""
-    printf '%s\n' "2026-01-01T00:00:00+0000 host unit[1]: warn" | stream_reader J ""
+    printf '%s\n' "2026-01-01T00:00:00,000001+00:00 kernel: oops" | stream_reader D bootT
+    printf '%s\n' "2026-01-01T00:00:00+0000 host unit[1]: warn" | stream_reader J bootT
     local c; c=$(cat "$FD_LOGS"/dmesg_*.log)
     [[ "$c" =~ D:\ 2026-01-01T00:00:00,000001\+00:00\ kernel:\ oops\ @rcv=[0-9]+\.[0-9]+ ]] || { echo "bad D line: $c" >&2; rc=1; }
     [[ "$c" =~ J:\ 2026-01-01T00:00:00\+0000\ host\ unit\[1\]:\ warn\ @rcv=[0-9]+\.[0-9]+ ]] || { echo "bad J line: $c" >&2; rc=1; }
@@ -485,7 +485,7 @@ test_collector_dmesg_stream_reader_skips_replay() {
         "2026-01-01T10:00:09,000001+00:00 last recorded" \
         "2026-01-01T10:01:00,000001+00:00 brand new" \
         "2026-01-01T09:00:00,000001+00:00 odd late line" \
-        | stream_reader D "2026-01-01T10:00:09,000001+00:00"
+        | { mkdir -p "$FD_LOGS"; printf 'boot=bootT\n2026-01-01T10:00:09,000001+00:00 last recorded\n' > "$FD_LOGS/dmesg.state.D"; stream_reader D bootT; }
     local c; c=$(cat "$FD_LOGS"/dmesg_*.log)
     assert_not_contains "$c" "old one" "older replay skipped" || rc=1
     assert_not_contains "$c" "old two" "older replay skipped" || rc=1
@@ -495,23 +495,48 @@ test_collector_dmesg_stream_reader_skips_replay() {
     test_end
 }
 
-test_collector_dmesg_last_recorded_token() {
-    test_start "dmesg: last_recorded_token only trusts the same boot"
+test_collector_dmesg_iso_to_us() {
+    test_start "dmesg: iso_to_us normalises offsets to UTC microseconds"
     source "$REPO_LIB/collector_dmesg.sh"
-    local rc=0 f="$FD_LOGS/dmesg_20260101_100000.log"
-    {
-        echo "--- COLLECTOR START 2026-01-01T09:00:00+0000 epoch=1 boot=bootA sudo=1 ---"
-        echo "D: 2026-01-01T09:00:01,1+00:00 a @rcv=1.1"
-        echo "--- COLLECTOR START 2026-01-01T10:00:00+0000 epoch=2 boot=bootB sudo=1 ---"
-        echo "D: 2026-01-01T10:00:02,1+00:00 b @rcv=2.1"
-        echo "J: 2026-01-01T10:00:03+0000 h u: j @rcv=2.2"
-    } > "$f"
-    assert_eq "2026-01-01T10:00:02,1+00:00" "$(last_recorded_token D bootB)" "D token, same boot" || rc=1
-    assert_eq "2026-01-01T10:00:03+0000" "$(last_recorded_token J bootB)" "J token, same boot" || rc=1
-    assert_eq "" "$(last_recorded_token D bootC)" "other boot: record everything" || rc=1
-    # a start marker newer than the last token invalidates it
-    echo "--- COLLECTOR START 2026-01-01T11:00:00+0000 epoch=3 boot=bootB sudo=1 ---" >> "$f"
-    assert_eq "" "$(last_recorded_token D bootB)" "tokens before the newest start marker are stale" || rc=1
+    local rc=0
+    iso_to_us "2026-01-01T10:00:00,000001+00:00"
+    assert_eq 1767261600000001 "$REPLY" "dmesg stamp" || rc=1
+    iso_to_us "2026-01-01T11:00:03+0100"
+    assert_eq 1767261603000000 "$REPLY" "journal stamp with offset" || rc=1
+    iso_to_us "garbage" && rc=1
+    [ "$rc" -eq 0 ]
+    test_end
+}
+
+test_collector_dmesg_replay_state_survives_quiet_restart() {
+    test_start "dmesg: replay state persists across rotation and quiet restarts; same-second new lines kept"
+    source "$REPO_LIB/collector_dmesg.sh"
+    local rc=0 c
+    printf '%s\n' \
+        "2026-01-01T10:00:00+0000 h u: one" \
+        "2026-01-01T10:00:00+0000 h u: two" | stream_reader J bootX
+    # quiet restart (nothing recorded): the guard must still hold, in another
+    # timezone offset representation, and keep genuinely new same-second lines
+    rm -f "$FD_LOGS"/dmesg_*.log
+    printf '%s\n' \
+        "2026-01-01T11:00:00+0100 h u: one" \
+        "2026-01-01T11:00:00+0100 h u: two" \
+        "2026-01-01T11:00:00+0100 h u: three" \
+        "2026-01-01T11:00:01+0100 h u: four" | stream_reader J bootX
+    c=$(cat "$FD_LOGS"/dmesg_*.log)
+    assert_not_contains "$c" "u: one" "replay skipped" || rc=1
+    assert_not_contains "$c" "u: two" "last recorded line skipped (no duplicate)" || rc=1
+    assert_contains "$c" "u: three" "new line in the same second kept" || rc=1
+    assert_contains "$c" "u: four" "newer line kept" || rc=1
+    # a further restart replaying the same lines records nothing at all
+    rm -f "$FD_LOGS"/dmesg_*.log
+    printf '%s\n' \
+        "2026-01-01T10:00:00+0000 h u: three" "2026-01-01T10:00:01+0000 h u: four" | stream_reader J bootX
+    assert_eq "" "$(cat "$FD_LOGS"/dmesg_*.log)" "quiet restart records nothing" || rc=1
+    # a new boot resets the guard
+    rm -f "$FD_LOGS"/dmesg_*.log
+    printf '%s\n' "2026-01-01T10:00:00+0000 h u: one" | stream_reader J bootY
+    assert_contains "$(cat "$FD_LOGS"/dmesg_*.log)" "u: one" "new boot: record everything" || rc=1
     [ "$rc" -eq 0 ]
     test_end
 }

@@ -49,59 +49,77 @@ record_xorg_status() {
 
 # Replay guard. `dmesg -w` first prints the whole ring buffer and
 # `journalctl -f` the last 10 lines, so every collector restart would
-# re-record old events as if new. Within the same boot, the first token (ISO
-# timestamp) of the last recorded "<tag>: " line tells the reader which lines
-# it has already seen.
-# last_recorded_token <tag> <boot_id>   -> token (or empty)
-last_recorded_token() {
-    local tag="$1" boot="$2" f l tok="" marker_boot="" f_tok f_marker
-    local files
-    files=$(find "$FD_LOGS" -maxdepth 1 -name 'dmesg_????????_??????.log' -type f 2>/dev/null | sort -r | head -3)
-    for f in $files; do
-        f_tok=""; f_marker=""
-        while IFS= read -r l; do
-            case "$l" in
-                "--- COLLECTOR START "*)
-                    f_marker=${l##*boot=}; f_marker=${f_marker%% *}
-                    f_tok="" ;;    # tokens before a start marker are older replays
-                "$tag: "*)
-                    f_tok=${l#"$tag: "}; f_tok=${f_tok%% *} ;;
-            esac
-        done < <(tail -n 400 "$f" 2>/dev/null)
-        [ -z "$tok" ] && [ -z "$marker_boot" ] && tok="$f_tok"
-        [ -z "$marker_boot" ] && marker_boot="$f_marker"
-        [ -n "$marker_boot" ] && break
-    done
-    # Only trust it when the last recorded start belongs to this boot
-    if [ -n "$tok" ] && [ "$marker_boot" = "$boot" ]; then
-        echo "$tok"
+# re-record old events as if new. The last recorded raw line of each stream
+# (plus the boot id) is persisted in $FD_LOGS/dmesg.state.<tag>, rewritten
+# after every recorded line. It does not depend on segment rotation, on how
+# long the collector ran, or on whether the latest run recorded anything: the
+# state only resets when the boot id changes. Replayed lines are recognised
+# by UTC-normalised time (no local time / DST dependence) plus, within the
+# same microsecond/second, the text of the last recorded line (compared without its timestamp, whose
+# offset can differ after a DST change).
+
+# iso_to_us <stamp>: sets REPLY to microseconds since the epoch (UTC) for
+# "2026-01-01T10:00:00,000001+00:00" (dmesg) or "2026-01-01T10:00:03+0100"
+# (journalctl short-iso). Returns 1 if not such a stamp. Pure bash.
+iso_to_us() {
+    local re='^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})([.,]([0-9]+))?(Z|([+-])([0-9]{2}):?([0-9]{2}))?$'
+    [[ "$1" =~ $re ]] || return 1
+    local y=$((10#${BASH_REMATCH[1]})) mo=$((10#${BASH_REMATCH[2]})) d=$((10#${BASH_REMATCH[3]}))
+    local frac="${BASH_REMATCH[8]:-}000000" off=0
+    frac=${frac:0:6}
+    if [ -n "${BASH_REMATCH[10]}" ]; then
+        off=$(( 10#${BASH_REMATCH[11]} * 3600 + 10#${BASH_REMATCH[12]} * 60 ))
+        [ "${BASH_REMATCH[10]}" = "-" ] && off=$((-off))
     fi
+    [ "$mo" -le 2 ] && y=$((y - 1))
+    local era=$((y / 400)) yoe doy days
+    yoe=$((y - era * 400))
+    doy=$(( (153 * ((mo + 9) % 12) + 2) / 5 + d - 1 ))
+    days=$(( era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468 ))
+    REPLY=$(( (days * 86400 + 10#${BASH_REMATCH[4]} * 3600 + 10#${BASH_REMATCH[5]} * 60 + 10#${BASH_REMATCH[6]} - off) * 1000000 + 10#$frac ))
 }
 
 # Writer for one input stream (stdin). It rotates segments itself: a
 # pipeline's `while read` loop is its own subshell, so the rollover done by
 # the sync loop is invisible to it and every line would otherwise end up in
 # the first segment forever.
-# stream_reader <tag> [skip_before_token]
+# stream_reader <tag> [boot_id]
 stream_reader() {
-    local tag="$1" skip="${2:-}" line first rc
+    local tag="$1" boot="${2:-}" line rc us sb="" skip_line="" skip_us=""
+    local state="$FD_LOGS/dmesg.state.$tag"
+    [ -n "$boot" ] || boot=$(current_boot_id)
     FD_CURRENT_SEGMENT=""
     FD_SEGMENT_OPENED_AT=0
     open_segment "$STREAM" "$SEGMENT"
+    if [ -r "$state" ]; then
+        { IFS= read -r sb; IFS= read -r skip_line; } < "$state" 2>/dev/null || true
+        if [ "$sb" = "boot=$boot" ] && iso_to_us "${skip_line%% *}"; then
+            skip_us=$REPLY
+        fi
+    fi
     while true; do
         if IFS= read -r -t 10 line; then
-            first=${line%% *}
-            if [ -n "$skip" ]; then
-                # Replay of an already-recorded line? (same boot, older ISO stamp)
-                if [[ "$first" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T ]] && [[ "$first" < "$skip" ]]; then
-                    continue
+            if iso_to_us "${line%% *}"; then
+                us=$REPLY
+                if [ -n "$skip_us" ]; then
+                    if [ "$us" -lt "$skip_us" ]; then
+                        continue
+                    elif [ "$us" -eq "$skip_us" ]; then
+                        # Same instant as the last recorded line: replay up to
+                        # and including that exact line, new lines after it.
+                        [ "${line#* }" = "${skip_line#* }" ] && skip_us=""
+                        continue
+                    fi
+                    skip_us=""
                 fi
-                [[ "$first" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T ]] && skip=""
+            else
+                us=""
             fi
             if should_roll_segment "$SEGMENT"; then
                 open_segment "$STREAM" "$SEGMENT"
             fi
             fsync_line "$FD_CURRENT_SEGMENT" "$tag: $line @rcv=$(ts_epochns)"
+            [ -z "$us" ] || printf 'boot=%s\n%s\n' "$boot" "$line" > "$state" 2>/dev/null || true
         else
             rc=$?
             if [ "$rc" -gt 128 ]; then
@@ -169,14 +187,9 @@ main() {
         echo "[$(ts_iso)] dmesg: dmesg+journal capture DISABLED" >> "$FD_LOGS/diag_events.log"
     fi
 
-    local last_d="" last_j=""
-    if [ "$have_sudo" -eq 1 ]; then
-        last_d=$(last_recorded_token D "$boot")
-        last_j=$(last_recorded_token J "$boot")
-        set_amdgpu_debug_mask
-    fi
+    [ "$have_sudo" -eq 1 ] && set_amdgpu_debug_mask
 
-    # Start marker (after the replay guard looked at the previous one)
+    # Start marker
     fsync_line "$FD_CURRENT_SEGMENT" "--- COLLECTOR START $(ts_iso) epoch=$(ts_epoch) boot=$boot sudo=$have_sudo ---"
 
     sync_loop 200>&- &
@@ -185,10 +198,10 @@ main() {
         # Capture dmesg (continuous). fsync per line: kernel messages are
         # rare and the last ones before a panic are precisely the evidence we
         # need — an unsynced page cache line dies with the kernel.
-        $FD_DMESG_CMD 2>/dev/null 200>&- | stream_reader D "$last_d" 200>&- &
+        $FD_DMESG_CMD 2>/dev/null 200>&- | stream_reader D "$boot" 200>&- &
 
         # Capture journal (continuous, warn-and-above only — low volume)
-        $FD_JOURNAL_CMD 2>/dev/null 200>&- | stream_reader J "$last_j" 200>&- &
+        $FD_JOURNAL_CMD 2>/dev/null 200>&- | stream_reader J "$boot" 200>&- &
     fi
 
     # Wait for any worker to die, then stop the rest (the supervisor
