@@ -291,10 +291,23 @@ run_tests() {
         td=$(mktemp -d -t freeze-diag-test.XXXXXX)
         (
             TEST_DIR="$td"
-            mock_setup || exit 1
+            # Tests must run outside any errexit-ignoring context (no `||`/`&&`/if
+            # around the call), so a `set -e` inside a test really aborts it.
+            set +e
+            _rt_done=0
+            # A test (or code it runs in-process) calling `exit 0` after a failed
+            # assertion must not pass: wrap `exit`, and report an abrupt end.
+            exit() {
+                local _c="${1:-$?}"
+                if [ "${_ASSERT_FAILED:-0}" -ne 0 ] && [ "$_c" = 0 ]; then _c=1; fi
+                builtin exit "$_c"
+            }
+            mock_setup || builtin exit 1
+            trap '_c=$?; if [ "${_rt_done:-0}" != 1 ] && [ "$_c" -ne 0 ] && [ "$_c" -ne 77 ] && [ "${_RESULT_REPORTED:-0}" -eq 0 ]; then echo -e "  ${RED}FAIL${NC} $func (aborted; exit $_c)"; fi; mock_teardown' EXIT
             # _rt_rc: tests may assign a global "rc" (e.g. run_helper); keep the runner's status separate.
             _rt_rc=0
-            "$func" || _rt_rc=$?
+            "$func"; _rt_rc=$?
+            _rt_done=1
             if [ "${_ASSERT_FAILED:-0}" -ne 0 ] && [ "$_rt_rc" -eq 0 ]; then _rt_rc=1; fi
             if [ -n "$CURRENT_TEST" ]; then
                 # test returned without calling test_end: report it here
@@ -302,7 +315,7 @@ run_tests() {
             elif [ "${_RESULT_REPORTED:-0}" -eq 0 ] && [ "$_rt_rc" -ne 0 ] && [ "$_rt_rc" -ne 77 ]; then
                 echo -e "  ${RED}FAIL${NC} $func (no result line; exit $_rt_rc)"
             fi
-            exit "$_rt_rc"
+            builtin exit "$_rt_rc"
         )
         _rt_rc=$?
         # Teardown regardless of what the test did to its EXIT trap.

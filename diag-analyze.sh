@@ -113,21 +113,24 @@ evidence_dirs() {
 }
 
 # Segment files of <stream> that can hold data in [freeze-window, freeze]:
-# modified no earlier than the window start. Oldest first, capped at <max>
-# (post-freeze segments are never read, only the earliest candidates are).
+# modified no earlier than the window start and not started after the freeze
+# (segment names carry their UTC start time). Oldest first, capped at <max>.
 segment_files() {
     local stream="$1" freeze_ts="${2:-}" window="${3:-300}" max="${4:-6}" d
     [ -n "$freeze_ts" ] || freeze_ts=$(ts_epoch)
-    local lower=$((freeze_ts - window - 60))
+    local lower=$((freeze_ts - window - 60)) upper_stamp
+    TZ=UTC printf -v upper_stamp '%(%Y%m%d_%H%M%S)T' "$((freeze_ts + EVIDENCE_SLACK))"
     local dirs=()
     mapfile -t dirs < <(evidence_dirs)
     for d in "${dirs[@]}"; do
         [ -d "$d" ] || continue
         find "$d" -maxdepth 1 -name "${stream}_????????_??????.log" \
             -newermt "@$lower" -printf '%T@ %p\n' 2>/dev/null || true
-    done | sort -n | awk '{
+    done | sort -n | awk -v upper="$upper_stamp" '{
         p = $0; sub(/^[^ ]+ /, "", p)
         n = p; sub(/.*\//, "", n)
+        stamp = substr(n, length(n) - 18, 15)
+        if (stamp > upper) next
         if (!(n in seen)) { seen[n] = 1; print p }
     }' | head -n "$max"
 }
@@ -202,9 +205,11 @@ grep_logs() {
 grep_dmesg() {
     local pattern="$1" freeze_ts="${2:-}" window="${3:-$EVIDENCE_WINDOW}" mode="${4:-ci}"
     [ -n "$freeze_ts" ] || freeze_ts=$(ts_epoch)
+    # Window filter first, then keep the newest matches: later (out of window)
+    # matches must never push in-window evidence out of the tail.
     grep_logs "^D: .*($pattern)" "$freeze_ts" "$window" "$mode" dmesg | \
-        { grep -av 'Command line:' || true; } | tail -n 400 | \
-        filter_lines_by_window "$freeze_ts" "$window"
+        { grep -aiv 'command line:' || true; } | \
+        filter_lines_by_window "$freeze_ts" "$window" | tail -n 400
     return 0
 }
 
@@ -249,8 +254,8 @@ journalctl_k() {
     [ -n "$freeze_ts" ] || freeze_ts=$(ts_epoch)
     [ "$mode" = cs ] || opts="-aiE"
     journal_boot_lines "${ANALYZE_BOOT:-$CURRENT_BOOT}" | \
-        { grep $opts -- "$pattern" || true; } | { grep -av 'Command line:' || true; } | \
-        tail -n 300 | filter_lines_by_window "$freeze_ts" "$window"
+        { grep $opts -- "$pattern" || true; } | { grep -aiv 'command line:' || true; } | \
+        filter_lines_by_window "$freeze_ts" "$window" | tail -n 300
     return 0
 }
 
@@ -340,6 +345,17 @@ find_freeze_time() {
         local -a find_args=(-maxdepth 1 -name 'heartbeat_*.log' -newermt "@$((session_start - seglen - 100))")
         [ "$cutoff" -gt 0 ] && find_args+=(! -newermt "@$((cutoff + seglen + 100))")
         candidates=$(find "$FD_LOGS" "${find_args[@]}" -printf '%T@ %p\n' 2>/dev/null | sort -rn | cut -d' ' -f2- || true)
+        # Live segments may be pruned: heartbeat copies in the session's crash
+        # bundles (diag-report) are the next best source.
+        local b bundle_candidates=""
+        if [ -n "${FD_ARCHIVE:-}" ]; then
+            for b in "$FD_ARCHIVE/crash_${session_id}_"*/segments; do
+                [ -d "$b" ] || continue
+                bundle_candidates+=$(find "$b" -maxdepth 1 -name 'heartbeat_*.log' -printf '%T@ %p\n' 2>/dev/null | sort -rn | cut -d' ' -f2- || true)
+                bundle_candidates+=$'\n'
+            done
+        fi
+        candidates+="${candidates:+$'\n'}${bundle_candidates}"
         local line ts
         while IFS= read -r f; do
             [ -f "$f" ] || continue
@@ -404,7 +420,7 @@ reset_analysis_state() {
 # for oops/GPF/lockup/MCE signatures. Case-sensitive and anchored to the
 # kernel's own wording: a case-insensitive "Oops"/"BUG:" also matches
 # whoopsie and "debug:" in userspace logs.
-KERNEL_FAULT_PATTERN='Oops[: -]|BUG: |kernel BUG at|general protection fault|double fault|invalid opcode:|soft lockup - CPU|INFO: task .* blocked for more than|Kernel panic|[Mm]achine [Cc]heck|mce: \[Hardware Error\]|mce:.*(error|bank)|RIP: 0010:'
+KERNEL_FAULT_PATTERN='Oops[: -]|BUG: |kernel BUG at|general protection fault|double fault|invalid opcode:|soft lockup - CPU|Kernel panic|[Mm]achine [Cc]heck|mce: \[Hardware Error\]|mce:.*(error|bank)|RIP: 0010:|hard LOCKUP|rcu.* detected stall|self-detected stall|blocked for more than'
 
 analyze_kernel_faults() {
     local freeze_ts="$1"
@@ -419,9 +435,9 @@ analyze_kernel_faults() {
         matches+="${matches:+$'\n'}[journal]"$'\n'"$jmatches"
     fi
 
-    if echo "$matches" | grep -qE 'general protection fault|Oops|BUG: |kernel BUG at|double fault|[Mm]achine [Cc]heck|mce: \[Hardware Error\]|Kernel panic'; then
+    if echo "$matches" | grep -qE 'general protection fault|Oops|BUG: |kernel BUG at|double fault|[Mm]achine [Cc]heck|mce: \[Hardware Error\]|Kernel panic|hard LOCKUP'; then
         SCORE_KERNEL=4
-    elif echo "$matches" | grep -qE 'soft lockup|blocked for more than|invalid opcode'; then
+    elif echo "$matches" | grep -qE 'soft lockup|blocked for more than|invalid opcode|detected stall|self-detected stall'; then
         SCORE_KERNEL=3
     fi
     KERNEL_EVIDENCE="$matches"
@@ -431,18 +447,34 @@ analyze_kernel_faults() {
 # Lists records near the freeze; root-only contents are noted (and are
 # auto-copied into crash bundles when fd-pstore-dump is installed).
 analyze_pstore() {
-    local freeze_ts="$1" info="" d mt
-    for d in /var/lib/systemd/pstore/* /sys/fs/pstore/*; do
+    local freeze_ts="$1" info="" d mt t hits
+    local -a dirs=() recs=()
+    # FD_PSTORE_DIRS (space separated) overrides the system locations (tests).
+    read -r -a dirs <<< "${FD_PSTORE_DIRS:-/var/lib/systemd/pstore /sys/fs/pstore}"
+    for d in "${dirs[@]}"; do recs+=("$d"/*); done
+    # Copies preserved in the crash bundle by fd-pstore-dump: readable even
+    # when /sys/fs/pstore is root-only or already cleared.
+    if [ -n "${ANALYZE_SESSION:-}" ] && [ -n "${FD_ARCHIVE:-}" ]; then
+        recs+=("$FD_ARCHIVE/crash_${ANALYZE_SESSION}_"*/pstore.*/copy-*/*)
+    fi
+    for d in "${recs[@]}"; do
         [ -e "$d" ] || continue
         mt=$(stat -c %Y "$d" 2>/dev/null) || continue
         # Records written within 1h before .. 24h after the freeze
         if [ "$mt" -ge $((freeze_ts - 3600)) ] && [ "$mt" -le $((freeze_ts + 86400)) ]; then
             info+="  $(date -d "@$mt" '+%F %T' 2>/dev/null)  $d"$'\n'
+            if [ -f "$d" ] && [ -r "$d" ]; then
+                hits=$(head -c 1048576 "$d" 2>/dev/null | grep -aE -m3 "$KERNEL_FAULT_PATTERN" || true)
+                if [ -n "$hits" ]; then
+                    info+="$(printf '%s\n' "$hits" | sed 's/^/      /')"$'\n'
+                    t=4
+                fi
+            fi
         fi
     done
     PSTORE_INFO="$info"
-    if [ -n "$info" ] && [ "$SCORE_KERNEL" -lt 3 ]; then
-        SCORE_KERNEL=3   # a panic record exists even if no text was captured
+    if [ -n "$info" ] && [ "$SCORE_KERNEL" -lt "${t:-3}" ]; then
+        SCORE_KERNEL="${t:-3}"   # a panic record exists even if no text was captured
     fi
 }
 
@@ -888,16 +920,30 @@ severity_blocks() {
     esac
 }
 
-# The segment of <stream> that was being written at the freeze.
-excerpt_file() {
-    local stream="$1" freeze_ts="$2" f mt best=""
+# Last 10 lines of <stream> written by the analysed session before the freeze.
+# Segments are window-aligned, so a recovery boot may append to the crashed
+# session's file: lines are bounded by their own timestamps (leading epoch,
+# "=== SNAPSHOT <epoch>" header or "@rcv=<epoch>" suffix), not by file edges.
+# Lines without a timestamp follow the decision of the line before them.
+excerpt_lines() {
+    local stream="$1" freeze_ts="$2" lo=0 f
+    if [[ "${ANALYZE_SESSION:-}" =~ _([0-9]+)$ ]]; then lo="${BASH_REMATCH[1]}"; fi
+    local -a files=()
     while IFS= read -r f; do
-        [ -n "$f" ] || continue
-        mt=$(stat -c %Y "$f" 2>/dev/null) || continue
-        [ "$mt" -le $((freeze_ts + 300)) ] && best="$f"
-        [ -n "$best" ] || best="$f"
+        [ -n "$f" ] && files+=("$f")
     done < <(segment_files "$stream" "$freeze_ts" 900 6)
-    echo "$best"
+    [ "${#files[@]}" -gt 0 ] || return 0
+    cat -- "${files[@]}" 2>/dev/null | awk -v lo="$lo" -v hi="$((freeze_ts + EVIDENCE_SLACK))" '
+        BEGIN { keep = 1 }
+        {
+            e = -1
+            if (match($0, /@rcv=[0-9]+/)) e = substr($0, RSTART + 5, RLENGTH - 5) + 0
+            else if (match($0, /^=== SNAPSHOT [0-9]+/)) e = substr($0, 14, RLENGTH - 13) + 0
+            else if (match($0, /^[0-9]+/) && RLENGTH >= 6) e = substr($0, 1, RLENGTH) + 0
+            if (e >= 0) keep = (e >= lo && e <= hi)
+            if (keep) { buf[n % 10] = $0; n++ }
+        }
+        END { for (i = (n > 10 ? n - 10 : 0); i < n; i++) print buf[i % 10] }'
 }
 
 generate_report() {
@@ -1071,9 +1117,9 @@ generate_report() {
             local stream lf
             for stream in heartbeat fast cpu gpu watchdog detailed dmesg; do
                 echo "--- $stream ---"
-                lf=$(excerpt_file "$stream" "$freeze_ts")
+                lf=$(excerpt_lines "$stream" "$freeze_ts")
                 if [ -n "$lf" ]; then
-                    tail -10 "$lf" 2>/dev/null || echo "(empty)"
+                    printf '%s\n' "$lf"
                 else
                     echo "(no logs)"
                 fi
@@ -1149,6 +1195,15 @@ resolve_target() {
                 FREEZE_TS=$(date -d "$detected_fallback" +%s 2>/dev/null || echo 0)
                 if [ "$FREEZE_TS" -ne 0 ]; then
                     echo "Warning: pre-crash data purged — using detection time." >&2
+                    # Detection happens in the recovery boot: never anchor the
+                    # windows past the start of the next session.
+                    local nxt=0
+                    if [[ "$ANALYZE_SESSION" =~ _([0-9]+)$ ]]; then
+                        nxt=$(next_session_start "${BASH_REMATCH[1]}")
+                    fi
+                    if [ "$nxt" -gt 0 ] && [ "$FREEZE_TS" -ge "$nxt" ]; then
+                        FREEZE_TS=$((nxt - 1))
+                    fi
                 fi
             fi
         fi
