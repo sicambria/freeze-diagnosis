@@ -14,15 +14,23 @@
 #
 # Targeted experiments (NOT part of --fix-all; apply one at a time):
 #   diag-harden.sh --disable-cpu-boost                 Turbo boost off now + persist (HW marginality mitigation)
-#   diag-harden.sh --enable-cpu-boost                  Re-enable turbo boost, remove persistence
+#   diag-harden.sh --enable-cpu-boost                  Restore the previous turbo boost state, remove persistence
 #   diag-harden.sh --enable-iommu-strict               GRUB iommu.strict=1 (rogue-DMA corruption becomes visible IO_PAGE_FAULTs)
 #   diag-harden.sh --relax-panic                       Revert panic-on-lockup posture (after system proven stable)
 #
 #   diag-harden.sh --help                             Show this message
+#
+# Testing hooks (all default to the real system paths): FD_GRUB_FILE,
+# FD_SYSCTL_FILE, FD_SYSCTL_FILE_LEGACY, FD_SYSCTL_CONF, FD_PROC_SYS,
+# FD_PROC_CMDLINE, FD_BOOST_PATH, FD_BOOST_UNIT, FD_BOOST_STATE, FD_SYSTEMCTL,
+# FD_SUDO (command prefix used for privileged operations; empty = run directly).
 
-set -euo pipefail
+# Strict mode only when executed; sourcing (tests) must not alter the caller.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    set -euo pipefail
+fi
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/diag.conf"
 
 RED='\033[0;31m'
@@ -45,164 +53,513 @@ info() { echo -e "  ${YELLOW}[INFO]${NC} $*"; }
 warn() { echo -e "  ${RED}[WARN]${NC} $*"; }
 cmd()  { echo -e "  ${BOLD}\$${NC} $*"; }
 
-check_sudo() {
-    if ! sudo -n true 2>/dev/null; then
-        warn "This command requires passwordless sudo."
-        info "Try: sudo $0"
-        exit 1
+# ---- Paths (overridable for tests) ----
+GRUB_FILE="${FD_GRUB_FILE:-/etc/default/grub}"
+SYSCTL_FILE="${FD_SYSCTL_FILE:-/etc/sysctl.d/99-zz-freeze-diag.conf}"
+# Older releases wrote 99-freeze.conf, which sorts before Debian's
+# 99-sysctl.conf and was overridden by it; its entries are migrated.
+SYSCTL_FILE_LEGACY="${FD_SYSCTL_FILE_LEGACY:-/etc/sysctl.d/99-freeze.conf}"
+SYSCTL_CONF="${FD_SYSCTL_CONF:-/etc/sysctl.conf}"
+PROC_SYS="${FD_PROC_SYS:-/proc/sys}"
+PROC_CMDLINE="${FD_PROC_CMDLINE:-/proc/cmdline}"
+BOOST_PATH="${FD_BOOST_PATH:-/sys/devices/system/cpu/cpufreq/boost}"
+BOOST_UNIT="${FD_BOOST_UNIT:-/etc/systemd/system/disable-cpu-boost.service}"
+BOOST_STATE="${FD_BOOST_STATE:-/var/lib/freeze-diag/cpu-boost.prior}"
+SYSTEMCTL="${FD_SYSTEMCTL:-systemctl}"
+
+GRUB_UPDATED=false
+GRUB_MANUAL=()          # params that could not be written (no /etc/default/grub)
+SYSCTL_ENTRIES=()       # "key=value" entries to persist
+GRUB_BACKUP_DONE=false
+GRUB_LINES=()
+
+# ---- Privilege helpers ----
+# FD_SUDO set (even empty) wins; root runs directly; everyone else uses sudo.
+run_root() {
+    local prefix
+    if [ -n "${FD_SUDO+x}" ]; then
+        prefix="$FD_SUDO"
+    elif [ "$(id -u)" -eq 0 ]; then
+        prefix=""
+    else
+        prefix="sudo"
+    fi
+    if [ -n "$prefix" ]; then
+        $prefix "$@"
+    else
+        "$@"
     fi
 }
 
-# ---- GRUB helpers ----
+check_sudo() {
+    # Test/root runs bypass the probe
+    if [ -n "${FD_SUDO+x}" ] || [ "$(id -u)" -eq 0 ]; then
+        return 0
+    fi
+    if sudo -n true 2>/dev/null; then
+        return 0
+    fi
+    # Not passwordless: ask once interactively instead of refusing
+    if [ -t 0 ] && sudo -v; then
+        return 0
+    fi
+    warn "This command needs sudo (passwordless, or run it from a terminal)."
+    info "Try: sudo $0 ${1:-}"
+    exit 1
+}
 
-GRUB_FILE="/etc/default/grub"
+# Write <src> to <dest> as root, atomically (stage next to dest, then rename).
+install_root_file() {
+    local src="$1" dest="$2" mode="${3:-0644}"
+    local stage="${dest}.freeze-diag.new.$$"
+    run_root install -m "$mode" "$src" "$stage" || return 1
+    if ! run_root mv -f "$stage" "$dest"; then
+        run_root rm -f "$stage" 2>/dev/null || true
+        return 1
+    fi
+}
 
-read_grub_cmdline() {
-    local which="${1:-DEFAULT}"  # DEFAULT or LINUX
-    local var
-    case "$which" in
-        DEFAULT) var="GRUB_CMDLINE_LINUX_DEFAULT" ;;
-        LINUX)   var="GRUB_CMDLINE_LINUX" ;;
-        *)       var="GRUB_CMDLINE_LINUX_${which}" ;;
+make_tmp() {
+    mktemp "${TMPDIR:-/tmp}/fd-harden.XXXXXX"
+}
+
+# ---- GRUB: parsing ----
+# /etc/default/grub is shell syntax. Values are parsed (never interpolated
+# into sed) so quotes, '/', '&', comments and self-references survive.
+
+# Parse the text after "VAR=". Sets G_QUOTE (", ' or empty), G_CONTENT, G_REST.
+# Returns 1 for an unterminated quote.
+grub_parse_value() {
+    local v="$1" body i ch esc=0
+    G_QUOTE=""; G_CONTENT=""; G_REST=""
+    case "$v" in
+        \"*)
+            body="${v:1}"
+            for ((i = 0; i < ${#body}; i++)); do
+                ch="${body:i:1}"
+                if [ "$esc" = 1 ]; then esc=0
+                elif [ "$ch" = '\' ]; then esc=1
+                elif [ "$ch" = '"' ]; then
+                    G_QUOTE='"'; G_CONTENT="${body:0:i}"; G_REST="${body:i+1}"
+                    return 0
+                fi
+            done
+            return 1 ;;
+        \'*)
+            body="${v:1}"
+            if [[ "$body" == *\'* ]]; then
+                G_QUOTE="'"; G_CONTENT="${body%%\'*}"; G_REST="${body#*\'}"
+                return 0
+            fi
+            return 1 ;;
+        *)
+            # unquoted: ends at whitespace or a comment
+            G_CONTENT="${v%%[[:space:]#]*}"
+            G_REST="${v#"$G_CONTENT"}"
+            return 0 ;;
     esac
-    grep "^${var}=" "$GRUB_FILE" 2>/dev/null | sed 's/^[^=]*=//; s/"//g' || echo ""
+}
+
+# Load the GRUB file into GRUB_LINES. Returns 1 when absent/unreadable.
+grub_load() {
+    GRUB_LINES=()
+    [ -f "$GRUB_FILE" ] || return 1
+    if [ -r "$GRUB_FILE" ]; then
+        mapfile -t GRUB_LINES < "$GRUB_FILE"
+    else
+        mapfile -t GRUB_LINES < <(run_root cat "$GRUB_FILE")
+    fi
+    return 0
+}
+
+grub_var_name() {
+    case "$1" in
+        DEFAULT) echo "GRUB_CMDLINE_LINUX_DEFAULT" ;;
+        LINUX)   echo "GRUB_CMDLINE_LINUX" ;;
+        *)       echo "GRUB_CMDLINE_LINUX_${1}" ;;
+    esac
+}
+
+# Index of the last live (uncommented) assignment of <var>, or empty.
+grub_last_assign() {
+    local var="$1" i re last=""
+    re="^[[:space:]]*(export[[:space:]]+)?${var}=(.*)\$"
+    for i in "${!GRUB_LINES[@]}"; do
+        [[ "${GRUB_LINES[i]}" =~ $re ]] && last="$i"
+    done
+    echo "$last"
+}
+
+# Effective value of <var>: assignments applied in order, "$VAR"/"${VAR}"
+# self-references resolved against the previous value.
+grub_effective() {
+    local var="$1" acc="" i re c
+    re="^[[:space:]]*(export[[:space:]]+)?${var}=(.*)\$"
+    for i in "${!GRUB_LINES[@]}"; do
+        [[ "${GRUB_LINES[i]}" =~ $re ]] || continue
+        grub_parse_value "${BASH_REMATCH[2]}" || continue
+        c="$G_CONTENT"
+        c="${c//\$\{$var\}/$acc}"
+        c="${c//\$$var/$acc}"
+        acc="$c"
+    done
+    printf '%s' "$acc"
+}
+
+# Compat: effective cmdline of DEFAULT / LINUX straight from the file.
+read_grub_cmdline() {
+    grub_load || return 0
+    grub_effective "$(grub_var_name "${1:-DEFAULT}")"
+}
+
+# Last occurrence of <key> across GRUB_CMDLINE_LINUX then _DEFAULT (the
+# kernel honours the last one; DEFAULT is emitted after LINUX). Prints
+# "<value>|<VAR>" and returns 0, or returns 1. A bare flag has value "".
+grub_effective_value() {
+    local key="$1" which var t found=1 out="" w
+    local -a toks
+    for which in LINUX DEFAULT; do
+        var=$(grub_var_name "$which")
+        read -ra toks <<< "$(grub_effective "$var")"
+        for t in "${toks[@]}"; do
+            if [ "$t" = "$key" ]; then out="|$var"; found=0
+            elif [[ "$t" == "$key="* ]]; then out="${t#*=}|$var"; found=0
+            fi
+        done
+    done
+    [ "$found" -eq 0 ] && printf '%s' "$out"
+    return "$found"
+}
+
+# True when <param> (key=value or bare key) is what the kernel will see.
+grub_param_effective() {
+    local param="$1" key="${1%%=*}" want="" cur
+    [[ "$param" == *=* ]] && want="${param#*=}"
+    cur=$(grub_effective_value "$key") || return 1
+    [ "${cur%%|*}" = "$want" ]
 }
 
 has_grub_param() {
-    local which="$1" param="$2"
-    local line
-    line=$(read_grub_cmdline "$which")
-    # Disable pathname expansion to prevent globbing on param values
-    local _had_noglob; shopt -qo noglob && _had_noglob=true || _had_noglob=false
-    set -f
-    local w
+    # has_grub_param <DEFAULT|LINUX> <token>: exact token in one variable
+    local line w
+    line=$(read_grub_cmdline "$1")
     for w in $line; do
-        [ "$w" = "$param" ] && { $_had_noglob || set +f; return 0; }
+        [ "$w" = "$2" ] && return 0
     done
-    $_had_noglob || set +f
     return 1
 }
 
 has_grub_key_with_value() {
-    local which="$1" key="$2"
-    local line
-    line=$(read_grub_cmdline "$which")
-    local _had_noglob; shopt -qo noglob && _had_noglob=true || _had_noglob=false
-    set -f
-    local w
+    local line w
+    line=$(read_grub_cmdline "$1")
     for w in $line; do
-        case "$w" in
-            "$key="*) { $_had_noglob || set +f; return 0; } ;;
-        esac
+        case "$w" in "$2="*) return 0 ;; esac
     done
-    $_had_noglob || set +f
     return 1
 }
 
 grub_key_value() {
-    local which="$1" key="$2"
-    local line
-    line=$(read_grub_cmdline "$which")
-    local _had_noglob; shopt -qo noglob && _had_noglob=true || _had_noglob=false
-    set -f
-    local w
+    local line w
+    line=$(read_grub_cmdline "$1")
     for w in $line; do
-        case "$w" in
-            "$key="*) echo "${w#*=}"; $_had_noglob || set +f; return 0 ;;
-        esac
+        case "$w" in "$2="*) echo "${w#*=}"; return 0 ;; esac
     done
-    $_had_noglob || set +f
     return 1
 }
 
+# ---- GRUB: editing (in memory, then one atomic write) ----
+
+# Remove every token equal to <key> or <key>=* from <content>.
+grub_content_without_key() {
+    local content="$1" key="$2" out="" t
+    local -a toks
+    read -ra toks <<< "$content"
+    for t in "${toks[@]}"; do
+        if [ "$t" = "$key" ] || [[ "$t" == "$key="* ]]; then continue; fi
+        out+="${out:+ }$t"
+    done
+    printf '%s' "$out"
+}
+
+# Rewrite the last assignment of <var> with new content, keeping its
+# prefix, quoting style and trailing comment. Creates the line if missing.
+# usage: grub_set_content <var> <new-content>
+grub_set_content() {
+    local var="$1" new="$2" idx re prefix q
+    idx=$(grub_last_assign "$var")
+    if [ -z "$idx" ]; then
+        GRUB_LINES+=("${var}=\"${new}\"")
+        return 0
+    fi
+    re="^([[:space:]]*(export[[:space:]]+)?)${var}=(.*)\$"
+    [[ "${GRUB_LINES[idx]}" =~ $re ]] || return 1
+    prefix="${BASH_REMATCH[1]}"
+    grub_parse_value "${BASH_REMATCH[3]}" || return 1
+    q="${G_QUOTE:-\"}"
+    GRUB_LINES[idx]="${prefix}${var}=${q}${new}${q}${G_REST}"
+}
+
+# Current content of the last assignment line (raw, before self-ref resolution)
+grub_line_content() {
+    local var="$1" idx re
+    idx=$(grub_last_assign "$var")
+    [ -n "$idx" ] || { printf ''; return 0; }
+    re="^[[:space:]]*(export[[:space:]]+)?${var}=(.*)\$"
+    [[ "${GRUB_LINES[idx]}" =~ $re ]] || return 1
+    grub_parse_value "${BASH_REMATCH[2]}" || return 1
+    printf '%s' "$G_CONTENT"
+}
+
+# A token we are willing to write: no quotes, backslashes, or expansions.
+grub_token_safe() {
+    [[ "$1" =~ ^[A-Za-z0-9_.:,=+@%/-]+$ ]]
+}
+
+grub_backup() {
+    [ "$GRUB_BACKUP_DONE" = true ] && return 0
+    local backup="${GRUB_FILE}.freeze-diag.$(date +%Y%m%d-%H%M%S)"
+    if run_root cp -p "$GRUB_FILE" "$backup"; then
+        ok "Backup: ${BOLD}$backup${NC}"
+        GRUB_BACKUP_DONE=true
+        return 0
+    fi
+    warn "Could not back up $GRUB_FILE; refusing to edit it."
+    return 1
+}
+
+# Write GRUB_LINES back atomically.
+grub_write() {
+    local tmp dest mode
+    tmp=$(make_tmp) || return 1
+    printf '%s\n' "${GRUB_LINES[@]}" > "$tmp"
+    dest=$(readlink -f "$GRUB_FILE" 2>/dev/null || echo "$GRUB_FILE")
+    mode=$(stat -c %a "$dest" 2>/dev/null || echo 644)
+    if install_root_file "$tmp" "$dest" "$mode"; then
+        rm -f "$tmp"
+        return 0
+    fi
+    rm -f "$tmp"
+    return 1
+}
+
+# Hint for regenerating the boot configuration on this distribution.
+grub_update_hint() {
+    if command -v update-grub &>/dev/null; then
+        echo "sudo update-grub"
+    elif command -v grub2-mkconfig &>/dev/null; then
+        if [ -d /boot/grub2 ] || [ ! -d /boot/grub ]; then
+            echo "sudo grub2-mkconfig -o /boot/grub2/grub.cfg"
+        else
+            echo "sudo grub2-mkconfig -o /boot/grub/grub.cfg"
+        fi
+    elif command -v grub-mkconfig &>/dev/null; then
+        echo "sudo grub-mkconfig -o /boot/grub/grub.cfg"
+    else
+        echo "regenerate your bootloader configuration"
+    fi
+}
+
+# usage: add_grub_params <DEFAULT|LINUX> <description> <param>...
+# Each param (key=value or bare flag) replaces any other value of the same key
+# in BOTH GRUB_CMDLINE_LINUX and GRUB_CMDLINE_LINUX_DEFAULT, then is appended
+# to the target variable.
 add_grub_params() {
     local which="$1" desc="$2"
     shift 2
     local params=("$@")
-    local current
-    current=$(read_grub_cmdline "$which")
-    local changed=false
+    local target_var
+    target_var=$(grub_var_name "$which")
 
-    info "Adding to ${BOLD}GRUB_CMDLINE_LINUX_${which}${NC}: ${desc}"
+    info "Adding to ${BOLD}${target_var}${NC}: ${desc}"
 
-    local new_line="$current"
-    for p in "${params[@]}"; do
-        if has_grub_param "$which" "$p"; then
-            ok "Already present: ${BOLD}$p${NC}"
-        else
-            info "Adding: ${BOLD}$p${NC}"
-            new_line="$new_line $p"
-            changed=true
-        fi
-    done
-
-    if [ "$changed" = false ]; then
-        ok "All params already present in GRUB_CMDLINE_LINUX_${which}"
+    if ! grub_load; then
+        warn "$GRUB_FILE not found (systemd-boot, kernelstub or another bootloader?)."
+        info "Add these kernel parameters with your bootloader's own tooling: ${params[*]}"
+        GRUB_MANUAL+=("${params[@]}")
         return 0
     fi
 
-    # Trim leading spaces
-    new_line="${new_line# }"
+    local p key old v content newc changed=false
+    for p in "${params[@]}"; do
+        if ! grub_token_safe "$p"; then
+            warn "Refusing unsafe parameter: $p"
+            return 1
+        fi
+        if grub_param_effective "$p"; then
+            ok "Already effective: ${BOLD}$p${NC}"
+            continue
+        fi
+        key="${p%%=*}"
+        if old=$(grub_effective_value "$key"); then
+            info "Replacing existing ${BOLD}${key}${NC} (${key}=${old%%|*} in ${old##*|})"
+        fi
+        for v in "$(grub_var_name LINUX)" "$(grub_var_name DEFAULT)"; do
+            [ -n "$(grub_last_assign "$v")" ] || continue
+            content=$(grub_line_content "$v") || { warn "Cannot parse $v in $GRUB_FILE; edit it manually."; return 1; }
+            newc=$(grub_content_without_key "$content" "$key")
+            [ "$newc" = "$content" ] || grub_set_content "$v" "$newc"
+        done
+        info "Adding: ${BOLD}$p${NC}"
+        content=$(grub_line_content "$target_var") || { warn "Cannot parse $target_var in $GRUB_FILE; edit it manually."; return 1; }
+        grub_set_content "$target_var" "${content:+$content }$p"
+        changed=true
+    done
 
-    local var="GRUB_CMDLINE_LINUX_${which}"
-    sudo sed -i "s/^${var}=.*/${var}=\"${new_line}\"/" "$GRUB_FILE"
-    ok "Updated ${BOLD}${var}=\"${new_line}\"${NC}"
+    if [ "$changed" = false ]; then
+        ok "All params already effective in $GRUB_FILE"
+        return 0
+    fi
+
+    # Verify the in-memory result before touching the file
+    for p in "${params[@]}"; do
+        if ! grub_param_effective "$p"; then
+            warn "Internal check failed for $p; $GRUB_FILE left untouched."
+            return 1
+        fi
+    done
+
+    grub_backup || return 1
+    if ! grub_write; then
+        warn "Writing $GRUB_FILE failed; the backup is intact."
+        return 1
+    fi
+    # Re-read what is on disk
+    grub_load
+    for p in "${params[@]}"; do
+        if ! grub_param_effective "$p"; then
+            warn "After writing, ${p} is not effective in $GRUB_FILE; restore from the backup."
+            return 1
+        fi
+    done
+    ok "Updated ${BOLD}${target_var}=\"$(grub_effective "$target_var")\"${NC}"
     GRUB_UPDATED=true
 }
 
 # ---- Sysctl helpers ----
 
-SYSCTL_FILE="/etc/sysctl.d/99-freeze.conf"
-
-read_sysctl_val() {
-    local key="$1"
-    sysctl -n "$key" 2>/dev/null || echo ""
+sysctl_path() {
+    echo "$PROC_SYS/${1//.//}"
 }
 
+sysctl_exists() {
+    [ -e "$(sysctl_path "$1")" ]
+}
+
+read_sysctl_val() {
+    local p v=""
+    p=$(sysctl_path "$1")
+    if [ -r "$p" ]; then
+        v=$(cat "$p" 2>/dev/null || true)
+        v="${v//$'\t'/ }"
+    fi
+    printf '%s\n' "$v"
+}
+
+# Apply live and remember for persistence. Keys the running kernel does not
+# have (no CONFIG_HARDLOCKUP_DETECTOR, ...) are skipped with a warning.
 set_sysctl_key() {
     local key="$1" expected="$2" desc="$3"
     local current
-    current=$(read_sysctl_val "$key")
     info "${desc}"
+    if ! sysctl_exists "$key"; then
+        warn "${BOLD}${key}${NC} is not available on this kernel — skipped"
+        return 0
+    fi
+    current=$(read_sysctl_val "$key" | head -1)
     cmd "sysctl -w ${key}=${expected}"
     if [ "$current" = "$expected" ]; then
         ok "${BOLD}${key}${NC} already = ${expected}"
     else
         echo -e "    Current: ${YELLOW}${current}${NC} → ${GREEN}${expected}${NC}"
-        sudo sysctl -w "${key}=${expected}" > /dev/null
-        ok "${BOLD}${key}${NC} set to ${expected}"
-    fi
-    SYSCTL_ENTRIES="${SYSCTL_ENTRIES}${key}=${expected}\n"
-}
-
-install_sysctl_file() {
-    if [ -n "${SYSCTL_ENTRIES:-}" ]; then
-        local persisted
-        persisted=$(cat "$SYSCTL_FILE" 2>/dev/null || echo "")
-        local needs_update=false
-        while IFS= read -r line; do
-            [ -z "$line" ] && continue
-            # Whole-line exact match to avoid substring false-positives
-            # (e.g. "kernel.softlockup_panic=1" must not match "kernel.softlockup_panic=10")
-            if ! printf '%s\n' "$persisted" | grep -qxF "$line"; then
-                needs_update=true
-            fi
-        done < <(printf '%b\n' "$SYSCTL_ENTRIES")
-
-        if [ "$needs_update" = true ]; then
-            printf '%b\n' "$SYSCTL_ENTRIES" | sudo tee -a "$SYSCTL_FILE" > /dev/null
-            ok "Persisted to ${BOLD}$SYSCTL_FILE${NC}"
+        if run_root sysctl -w "${key}=${expected}" > /dev/null 2>&1 \
+            && [ "$(read_sysctl_val "$key" | head -1)" = "$expected" ]; then
+            ok "${BOLD}${key}${NC} set to ${expected}"
         else
-            ok "All sysctl entries already persisted in ${BOLD}$SYSCTL_FILE${NC}"
+            warn "Could not set ${key} (value is still $(read_sysctl_val "$key" | head -1)); not persisting it"
+            return 0
         fi
     fi
+    SYSCTL_ENTRIES+=("${key}=${expected}")
+}
+
+# Read "key = value" lines of a sysctl file into the assoc array named $2.
+sysctl_read_file() {
+    local file="$1" line k v
+    [ -r "$file" ] || return 0
+    while IFS= read -r line; do
+        line="${line%%#*}"
+        [[ "$line" == *=* ]] || continue
+        k="${line%%=*}"; v="${line#*=}"
+        k="${k//[[:space:]]/}"
+        v="${v#"${v%%[![:space:]]*}"}"; v="${v%"${v##*[![:space:]]}"}"
+        [ -n "$k" ] && SYSCTL_PERSISTED["$k"]="$v"
+    done < "$file"
+}
+
+# Persist SYSCTL_ENTRIES: merge with the entries this tool already manages
+# (or migrates from the legacy file) and rewrite the file whole, atomically.
+# Replacing instead of appending keeps toggles (panic <-> relax) from
+# growing the file or leaving stale values behind.
+install_sysctl_file() {
+    [ "${#SYSCTL_ENTRIES[@]}" -gt 0 ] || return 0
+    local -A SYSCTL_PERSISTED=()
+    local e k
+    sysctl_read_file "$SYSCTL_FILE_LEGACY"
+    sysctl_read_file "$SYSCTL_FILE"
+    for e in "${SYSCTL_ENTRIES[@]}"; do
+        SYSCTL_PERSISTED["${e%%=*}"]="${e#*=}"
+    done
+
+    local tmp
+    tmp=$(make_tmp) || return 1
+    {
+        echo "# Managed by freeze-diag diag-harden.sh — rewritten on every run."
+        echo "# Named 99-zz-* so it sorts after distro defaults."
+        for k in $(printf '%s\n' "${!SYSCTL_PERSISTED[@]}" | sort); do
+            echo "${k}=${SYSCTL_PERSISTED[$k]}"
+        done
+    } > "$tmp"
+
+    if [ -f "$SYSCTL_FILE" ] && cmp -s "$tmp" "$SYSCTL_FILE" && [ ! -e "$SYSCTL_FILE_LEGACY" ]; then
+        ok "Sysctl entries already persisted in ${BOLD}$SYSCTL_FILE${NC}"
+        rm -f "$tmp"
+        return 0
+    fi
+    if install_root_file "$tmp" "$SYSCTL_FILE" 0644; then
+        ok "Persisted to ${BOLD}$SYSCTL_FILE${NC}"
+        if [ -e "$SYSCTL_FILE_LEGACY" ]; then
+            run_root rm -f "$SYSCTL_FILE_LEGACY" && info "Migrated and removed legacy $SYSCTL_FILE_LEGACY"
+        fi
+    else
+        warn "Could not write $SYSCTL_FILE"
+    fi
+    rm -f "$tmp"
+    warn_sysctl_conf_conflicts
+    return 0
+}
+
+# /etc/sysctl.conf is applied after every sysctl.d file and would silently
+# undo the persisted values at boot.
+warn_sysctl_conf_conflicts() {
+    [ -r "$SYSCTL_CONF" ] || return 0
+    local e k v line cur
+    for e in "${SYSCTL_ENTRIES[@]}"; do
+        k="${e%%=*}"; v="${e#*=}"
+        cur=$(grep -E "^[[:space:]]*${k//./\\.}[[:space:]]*=" "$SYSCTL_CONF" 2>/dev/null | tail -1 || true)
+        [ -n "$cur" ] || continue
+        cur="${cur#*=}"
+        cur="${cur#"${cur%%[![:space:]]*}"}"; cur="${cur%"${cur##*[![:space:]]}"}"
+        if [ "$cur" != "$v" ]; then
+            warn "$SYSCTL_CONF sets ${k}=${cur}, which overrides ${v} at boot — edit it."
+        fi
+    done
+    return 0
 }
 
 # ---- Status display ----
 
 cmdline_status() {
-    local which="$1" label="$2"
-    local line
+    local which="$1" label="$2" line
     line=$(read_grub_cmdline "$which")
     if [ -n "$line" ]; then
         echo -e "  ${CYAN}${label}${NC}: ${BOLD}${line}${NC}"
@@ -211,39 +568,33 @@ cmdline_status() {
     fi
 }
 
+HARDEN_GRUB_KEYS=(
+    "amdgpu.lockup_timeout"
+    "amdgpu.gpu_recovery"
+    "nvme_core.default_ps_max_latency_us"
+    "panic"
+    "processor.max_cstate"
+    "idle"
+    "iommu.strict"
+)
+
 show_status() {
     header "System Hardening Status"
 
+    grub_load || true
     echo -e "${BOLD}Boot parameters (GRUB):${NC}"
-    cmdline_status "DEFAULT" "GRUB_CMDLINE_LINUX_DEFAULT"
-    cmdline_status "LINUX"   "GRUB_CMDLINE_LINUX"
+    if [ -f "$GRUB_FILE" ]; then
+        cmdline_status "DEFAULT" "GRUB_CMDLINE_LINUX_DEFAULT"
+        cmdline_status "LINUX"   "GRUB_CMDLINE_LINUX"
+    else
+        info "$GRUB_FILE not present (different bootloader?)"
+    fi
 
-    local -a grub_params=(
-        "amdgpu.lockup_timeout"
-        "amdgpu.gpu_recovery"
-        "nvme_core.default_ps_max_latency_us"
-        "panic"
-        "processor.max_cstate"
-        "idle"
-    )
-
-    for grp in "${grub_params[@]}"; do
-        local found_which="" found_val=""
-        for which in DEFAULT LINUX; do
-            if has_grub_key_with_value "$which" "$grp"; then
-                found_which="$which"
-                found_val=$(grub_key_value "$which" "$grp")
-                break
-            fi
-        done
-        if [ -n "$found_val" ]; then
-            local found_label
-            case "$found_which" in
-                DEFAULT) found_label="GRUB_CMDLINE_LINUX_DEFAULT" ;;
-                LINUX)   found_label="GRUB_CMDLINE_LINUX" ;;
-                *)       found_label="GRUB_CMDLINE_LINUX_${found_which}" ;;
-            esac
-            ok "${BOLD}${grp}${NC} → ${GREEN}${grp}=${found_val}${NC} (${found_label})"
+    local grp res val var
+    for grp in "${HARDEN_GRUB_KEYS[@]}"; do
+        if res=$(grub_effective_value "$grp"); then
+            val="${res%%|*}"; var="${res##*|}"
+            ok "${BOLD}${grp}${NC} → ${GREEN}${grp}=${val}${NC} (${var}, last occurrence wins)"
         else
             warn "${BOLD}${grp}${NC} → not set"
         fi
@@ -252,20 +603,19 @@ show_status() {
     echo ""
     echo -e "${BOLD}Runtime sysctl settings:${NC}"
 
-    local -a sysctl_keys=(
-        "kernel.softlockup_panic"
-        "kernel.hardlockup_panic"
-        "kernel.hung_task_panic"
-        "kernel.panic_on_oops"
-    )
-
-    for key in "${sysctl_keys[@]}"; do
-        local val
-        val=$(read_sysctl_val "$key")
-        if [ "$val" = "1" ]; then
+    local key
+    for key in kernel.softlockup_panic kernel.hardlockup_panic kernel.hung_task_panic kernel.panic_on_oops kernel.panic; do
+        local want="1"
+        [ "$key" = "kernel.panic" ] && want="10"
+        if ! sysctl_exists "$key"; then
+            info "${BOLD}${key}${NC} = (not available on this kernel)"
+            continue
+        fi
+        val=$(read_sysctl_val "$key" | head -1)
+        if [ "$val" = "$want" ]; then
             ok "${BOLD}${key}${NC} = ${GREEN}${val}${NC}"
         elif [ -n "$val" ]; then
-            warn "${BOLD}${key}${NC} = ${RED}${val}${NC}  (should be 1)"
+            warn "${BOLD}${key}${NC} = ${RED}${val}${NC}  (hardened value: ${want})"
         else
             warn "${BOLD}${key}${NC} = (unreadable)"
         fi
@@ -275,16 +625,16 @@ show_status() {
     echo -e "${BOLD}Runtime hardware posture:${NC}"
     local boost taint
     boost=$(cat "$BOOST_PATH" 2>/dev/null || echo "n/a")
-    taint=$(cat /proc/sys/kernel/tainted 2>/dev/null || echo "n/a")
+    taint=$(cat "$PROC_SYS/kernel/tainted" 2>/dev/null || echo "n/a")
     if [ "$boost" = "0" ]; then
         ok "${BOLD}CPU turbo boost${NC} = ${GREEN}disabled${NC} (marginality mitigation active)"
     else
         info "${BOLD}CPU turbo boost${NC} = ${boost} (1 = enabled)"
     fi
-    if systemctl is-enabled disable-cpu-boost.service > /dev/null 2>&1; then
+    if $SYSTEMCTL is-enabled disable-cpu-boost.service > /dev/null 2>&1; then
         ok "boost-off persistence: ${GREEN}enabled${NC} (disable-cpu-boost.service)"
     fi
-    if grep -qw 'iommu.strict=1' /proc/cmdline 2>/dev/null; then
+    if grep -qw 'iommu.strict=1' "$PROC_CMDLINE" 2>/dev/null; then
         ok "${BOLD}iommu.strict=1${NC} active this boot (DMA faults visible)"
     fi
     if [ "$taint" = "0" ] || [ "$taint" = "n/a" ]; then
@@ -297,37 +647,36 @@ show_status() {
 
     echo ""
     echo -e "${BOLD}Persistence files:${NC}"
-    if [ -f "$SYSCTL_FILE" ]; then
-        echo -e "  ${CYAN}$SYSCTL_FILE${NC}:"
+    local f line shown=false
+    for f in "$SYSCTL_FILE" "$SYSCTL_FILE_LEGACY"; do
+        [ -f "$f" ] || continue
+        shown=true
+        echo -e "  ${CYAN}$f${NC}:"
         while IFS= read -r line; do
             echo "    $line"
-        done < "$SYSCTL_FILE"
-    else
-        info "$SYSCTL_FILE: not present"
-    fi
+        done < "$f"
+    done
+    [ "$shown" = true ] || info "$SYSCTL_FILE: not present"
 
     if [ -f "$GRUB_FILE" ]; then
         echo ""
-        echo -e "${BOLD}Note:${NC} GRUB changes require ${YELLOW}sudo update-grub${NC} + reboot to take effect."
-        echo -e "      Sysctl changes are live immediately but require reboot to persist."
+        echo -e "${BOLD}Note:${NC} GRUB changes require ${YELLOW}$(grub_update_hint)${NC} + reboot to take effect."
+        echo -e "      Sysctl changes are live immediately and persist via the sysctl.d file."
 
-        # Detect GRUB modified but update-grub never run
-        local grub_has_params=false
-        for grp in "${grub_params[@]}"; do
-            if has_grub_key_with_value "DEFAULT" "$grp" || has_grub_key_with_value "LINUX" "$grp"; then
-                grub_has_params=true
-                break
-            fi
+        # Detect GRUB configured but not active: check each token individually
+        local missing="" res2 want tok cmdline
+        cmdline=" $(cat "$PROC_CMDLINE" 2>/dev/null) "
+        for grp in "${HARDEN_GRUB_KEYS[@]}"; do
+            res2=$(grub_effective_value "$grp") || continue
+            want="${res2%%|*}"
+            if [ -n "$want" ]; then tok="${grp}=${want}"; else tok="$grp"; fi
+            [[ "$cmdline" == *" $tok "* ]] || missing+="$tok "
         done
-        if [ "$grub_has_params" = true ]; then
-            local cmdline
-            cmdline=$(cat /proc/cmdline 2>/dev/null)
-            if ! echo "$cmdline" | grep -q "amdgpu.lockup_timeout\|amdgpu.gpu_recovery\|nvme_core.default_ps_max_latency_us\|panic=10"; then
-                echo ""
-                warn "GRUB has hardening params BUT they are NOT active this boot."
-                info "update-grub was not run after the last GRUB edit."
-                info "Run: ${BOLD}sudo update-grub && sudo reboot${NC}"
-            fi
+        if [ -n "$missing" ]; then
+            echo ""
+            warn "GRUB has params that are NOT active this boot: ${missing% }"
+            info "The boot configuration was not regenerated after the last edit, or you have not rebooted."
+            info "Run: ${BOLD}$(grub_update_hint) && sudo reboot${NC}"
         fi
     fi
 }
@@ -343,19 +692,6 @@ apply_amdgpu_recovery() {
     echo -e "  ${BOLD}amdgpu.gpu_recovery=1${NC}         — attempt GPU reset on lockup"
     echo ""
 
-    # Skip if params already set in either DEFAULT or LINUX
-    local all_present=true
-    for p in "amdgpu.lockup_timeout=10000" "amdgpu.gpu_recovery=1"; do
-        if ! has_grub_param "DEFAULT" "$p" && ! has_grub_param "LINUX" "$p"; then
-            all_present=false
-            break
-        fi
-    done
-    if [ "$all_present" = true ]; then
-        ok "Both amdgpu params already present in GRUB"
-        return 0
-    fi
-
     add_grub_params "DEFAULT" "AMD GPU lockup detection + recovery" \
         "amdgpu.lockup_timeout=10000" "amdgpu.gpu_recovery=1"
 }
@@ -367,11 +703,6 @@ apply_nvme_power_save() {
     echo -e ""
     echo -e "  ${BOLD}nvme_core.default_ps_max_latency_us=0${NC} — disable NVMe power saving"
     echo ""
-
-    if has_grub_param "DEFAULT" "nvme_core.default_ps_max_latency_us=0" || has_grub_param "LINUX" "nvme_core.default_ps_max_latency_us=0"; then
-        ok "NVMe power save fix already present in GRUB"
-        return 0
-    fi
 
     add_grub_params "DEFAULT" "NVMe power state latency fix" \
         "nvme_core.default_ps_max_latency_us=0"
@@ -386,20 +717,9 @@ apply_disable_deep_cstates() {
     echo -e "  ${BOLD}idle=nomwait${NC}              — use HLT instead of buggy MWAIT"
     echo ""
 
-    if has_grub_param "DEFAULT" "idle=nomwait" && has_grub_param "LINUX" "idle=nomwait"; then
-        if has_grub_key_with_value "DEFAULT" "processor.max_cstate" || has_grub_key_with_value "LINUX" "processor.max_cstate"; then
-            ok "Both C-state params already present in GRUB"
-            return 0
-        fi
-    fi
-
-    local target="LINUX"
-    add_grub_params "$target" "Ryzen deep C-state lockup fix" \
+    add_grub_params "LINUX" "Ryzen deep C-state lockup fix" \
         "processor.max_cstate=1" "idle=nomwait"
 }
-
-BOOST_PATH=/sys/devices/system/cpu/cpufreq/boost
-BOOST_UNIT=/etc/systemd/system/disable-cpu-boost.service
 
 apply_disable_cpu_boost() {
     header "Experiment: Disable CPU Turbo Boost"
@@ -410,36 +730,66 @@ apply_disable_cpu_boost() {
     echo -e "  throughput barely changes."
     echo ""
 
-    [ -w "$BOOST_PATH" ] || [ -e "$BOOST_PATH" ] || { warn "$BOOST_PATH not present on this system"; return 1; }
+    [ -e "$BOOST_PATH" ] || { warn "$BOOST_PATH not present on this system"; return 1; }
 
-    echo 0 | sudo tee "$BOOST_PATH" > /dev/null
+    # Remember what boost was before the first disable, so --enable-cpu-boost
+    # restores it (the user may have had boost off for another reason).
+    if [ ! -e "$BOOST_STATE" ]; then
+        local prior tmp
+        prior=$(cat "$BOOST_PATH" 2>/dev/null || echo 1)
+        tmp=$(make_tmp)
+        echo "$prior" > "$tmp"
+        run_root mkdir -p "$(dirname "$BOOST_STATE")"
+        if install_root_file "$tmp" "$BOOST_STATE" 0644; then
+            info "Recorded previous boost state (${prior}) in $BOOST_STATE"
+        else
+            warn "Could not record the previous boost state; --enable-cpu-boost will set 1"
+        fi
+        rm -f "$tmp"
+    fi
+
+    echo 0 | run_root tee "$BOOST_PATH" > /dev/null
     ok "boost = $(cat "$BOOST_PATH" 2>/dev/null) (0 = disabled)"
 
-    sudo tee "$BOOST_UNIT" > /dev/null <<'UNITEOF'
+    local unit_tmp
+    unit_tmp=$(make_tmp)
+    cat > "$unit_tmp" <<UNITEOF
 [Unit]
 Description=Disable CPU turbo boost (stability mitigation, freeze-diag harden)
 After=multi-user.target
 
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c 'echo 0 > /sys/devices/system/cpu/cpufreq/boost'
+ExecStart=/bin/sh -c 'echo 0 > ${BOOST_PATH}'
 
 [Install]
 WantedBy=multi-user.target
 UNITEOF
-    sudo systemctl daemon-reload
-    sudo systemctl enable disable-cpu-boost.service > /dev/null 2>&1
+    install_root_file "$unit_tmp" "$BOOST_UNIT" 0644
+    rm -f "$unit_tmp"
+    run_root $SYSTEMCTL daemon-reload
+    run_root $SYSTEMCTL enable disable-cpu-boost.service > /dev/null 2>&1 || true
     ok "Persisted across reboots (disable-cpu-boost.service enabled)"
     info "Rollback: $0 --enable-cpu-boost"
 }
 
 apply_enable_cpu_boost() {
-    header "Re-enable CPU Turbo Boost"
-    sudo systemctl disable disable-cpu-boost.service > /dev/null 2>&1 || true
-    sudo rm -f "$BOOST_UNIT"
-    sudo systemctl daemon-reload
-    echo 1 | sudo tee "$BOOST_PATH" > /dev/null 2>&1 || true
-    ok "boost = $(cat "$BOOST_PATH" 2>/dev/null) (1 = enabled); persistence removed"
+    header "Restore CPU Turbo Boost"
+    local prior=1
+    if [ -r "$BOOST_STATE" ]; then
+        prior=$(cat "$BOOST_STATE" 2>/dev/null || echo 1)
+        [[ "$prior" =~ ^[01]$ ]] || prior=1
+    else
+        info "No record of the previous state; assuming boost was on (1)."
+    fi
+    run_root $SYSTEMCTL disable disable-cpu-boost.service > /dev/null 2>&1 || true
+    run_root rm -f "$BOOST_UNIT"
+    run_root $SYSTEMCTL daemon-reload
+    if [ -e "$BOOST_PATH" ]; then
+        echo "$prior" | run_root tee "$BOOST_PATH" > /dev/null 2>&1 || true
+    fi
+    run_root rm -f "$BOOST_STATE"
+    ok "boost = $(cat "$BOOST_PATH" 2>/dev/null || echo n/a) (restored to ${prior}); persistence removed"
 }
 
 apply_iommu_strict() {
@@ -451,10 +801,6 @@ apply_iommu_strict() {
     echo -e "  Cost: a few % I/O overhead. Diagnostic posture, revert when done."
     echo ""
 
-    if has_grub_param "DEFAULT" "iommu.strict=1" || has_grub_param "LINUX" "iommu.strict=1"; then
-        ok "iommu.strict=1 already present in GRUB"
-        return 0
-    fi
     add_grub_params "LINUX" "strict IOMMU TLB invalidation (DMA fault visibility)" \
         "iommu.strict=1"
 }
@@ -464,45 +810,37 @@ apply_relax_panic() {
     echo -e "  The inverse of --panic-on-lockup. Once the system has proven"
     echo -e "  stable, panicking on every oops/lockup turns survivable events"
     echo -e "  into reboots. This restores recover-in-place behavior."
-    echo -e "  (amdgpu recovery params and panic=10 GRUB fallback are kept.)"
+    echo -e "  (amdgpu recovery params, panic=10 and kernel.panic=10 are kept:"
+    echo -e "   they only matter once a panic has actually happened.)"
     echo ""
 
     echo -e "${BOLD}Runtime sysctl settings (live immediately):${NC}"
-    SYSCTL_ENTRIES=""
+    SYSCTL_ENTRIES=()
     set_sysctl_key "kernel.softlockup_panic" "0" "Recover from soft lockup (no panic)"
     set_sysctl_key "kernel.hardlockup_panic" "0" "Recover from hard lockup (no panic)"
     set_sysctl_key "kernel.hung_task_panic" "0"  "Log hung tasks without panicking"
     set_sysctl_key "kernel.panic_on_oops"  "0"  "Contain oops without panicking"
-
-    # Rewrite (not append) the persisted file so =1 entries don't linger
-    if [ -f "$SYSCTL_FILE" ]; then
-        sudo sed -i \
-            -e 's/^kernel\.softlockup_panic=.*/kernel.softlockup_panic=0/' \
-            -e 's/^kernel\.hardlockup_panic=.*/kernel.hardlockup_panic=0/' \
-            -e 's/^kernel\.hung_task_panic=.*/kernel.hung_task_panic=0/' \
-            -e 's/^kernel\.panic_on_oops=.*/kernel.panic_on_oops=0/' \
-            "$SYSCTL_FILE"
-        ok "Rewrote persisted entries in ${BOLD}$SYSCTL_FILE${NC}"
-    else
-        install_sysctl_file
-    fi
+    install_sysctl_file
     info "Re-arm diagnostics anytime with: $0 --panic-on-lockup"
 }
 
 apply_panic_on_lockup() {
     header "Fix: Kernel Panic on Lockup"
-    echo -e  "  Makes the kernel panic (then reboot via panic=10) instead of"
+    echo -e  "  Makes the kernel panic (then reboot after 10s) instead of"
     echo -e  "  hanging frozen when a lockup is detected."
     echo -e  ""
     echo -e  "  ${BOLD}kernel.softlockup_panic=1${NC}  — panic on soft lockup"
     echo -e  "  ${BOLD}kernel.hardlockup_panic=1${NC}  — panic on hard lockup"
     echo -e  "  ${BOLD}kernel.hung_task_panic=1${NC}   — panic on hung task"
     echo -e  "  ${BOLD}kernel.panic_on_oops=1${NC}    — panic on kernel oops"
-    echo -e  "  ${BOLD}panic=10${NC}                   — reboot 10s after panic"
+    echo -e  "  ${BOLD}kernel.panic=10${NC}           — reboot 10s after panic (live + persisted)"
+    echo -e  "  ${BOLD}panic=10${NC}                   — same for early-boot panics (GRUB)"
     echo ""
 
     echo -e "${BOLD}Runtime sysctl settings (live immediately):${NC}"
-    SYSCTL_ENTRIES=""
+    SYSCTL_ENTRIES=()
+    # The reboot delay goes first: a panic with the default delay of 0 hangs
+    set_sysctl_key "kernel.panic" "10" "Reboot 10s after a kernel panic"
     set_sysctl_key "kernel.softlockup_panic" "1" "Panic on soft lockup"
     set_sysctl_key "kernel.hardlockup_panic" "1" "Panic on hard lockup (NMI watchdog)"
     set_sysctl_key "kernel.hung_task_panic" "1"  "Panic on hung task (D-state stuck)"
@@ -515,6 +853,25 @@ apply_panic_on_lockup() {
         "panic=10"
 }
 
+print_next_steps() {
+    echo ""
+    if [ "${#GRUB_MANUAL[@]}" -gt 0 ]; then
+        header "Manual step needed"
+        echo -e "  No $GRUB_FILE here. Add these kernel parameters to your bootloader:"
+        echo -e "  ${BOLD}${GRUB_MANUAL[*]}${NC}"
+        if command -v grubby &>/dev/null; then
+            cmd "sudo grubby --update-kernel=ALL --args=\"${GRUB_MANUAL[*]}\""
+        fi
+        return 0
+    fi
+    if [ "$GRUB_UPDATED" = true ]; then
+        echo -e "  ${YELLOW}Run${NC} $(grub_update_hint) ${YELLOW}then reboot to apply.${NC}"
+        if command -v grubby &>/dev/null && [ -d /boot/loader/entries ]; then
+            info "BLS system (Fedora/RHEL): if the new params are missing after reboot, also run: sudo grubby --update-kernel=ALL --args=\"<params>\""
+        fi
+    fi
+}
+
 apply_fix_all() {
     header "Applying ALL hardening fixes"
     echo -e "  This will modify both GRUB boot parameters and"
@@ -523,7 +880,7 @@ apply_fix_all() {
 
     # Ask for confirmation (only if stdin is a terminal)
     if [ -t 0 ]; then
-        echo -e "${YELLOW}WARNING:${NC} GRUB will be updated and will need ${BOLD}sudo update-grub${NC} + reboot."
+        echo -e "${YELLOW}WARNING:${NC} GRUB will be updated and the boot configuration must be regenerated."
         echo ""
         echo -ne "${BOLD}Proceed? [y/N]${NC} "
         read -r confirm
@@ -543,17 +900,19 @@ apply_fix_all() {
     apply_panic_on_lockup
 
     echo ""
-    if [ "$GRUB_UPDATED" = true ]; then
+    if [ "$GRUB_UPDATED" = true ] && [ "${#GRUB_MANUAL[@]}" -eq 0 ]; then
         header "Next Steps"
-        echo -e  "  ${BOLD}1.${NC} Update GRUB bootloader:"
-        cmd "sudo update-grub"
+        echo -e  "  ${BOLD}1.${NC} Regenerate the boot configuration:"
+        cmd "$(grub_update_hint)"
         echo ""
         echo -e  "  ${BOLD}2.${NC} Reboot to apply GRUB params:"
         cmd "sudo reboot"
         echo ""
         echo -e  "  ${BOLD}3.${NC} After reboot, verify with:"
         cmd "cat /proc/cmdline"
-        cmd "sysctl kernel.softlockup_panic kernel.hardlockup_panic kernel.hung_task_panic"
+        cmd "sysctl kernel.softlockup_panic kernel.hardlockup_panic kernel.hung_task_panic kernel.panic"
+    elif [ "${#GRUB_MANUAL[@]}" -gt 0 ]; then
+        print_next_steps
     else
         info "No GRUB changes needed — all params already present."
         echo ""
@@ -568,52 +927,45 @@ dry_run() {
     echo ""
 
     local has_changes=false
+    grub_load || true
 
-    # Check amdgpu
-    echo -e "${BOLD}1. amdgpu recovery${NC}"
-    for p in "amdgpu.lockup_timeout=10000" "amdgpu.gpu_recovery=1"; do
-        if has_grub_param "DEFAULT" "$p" || has_grub_param "LINUX" "$p"; then
-            ok "${BOLD}${p}${NC} already set"
+    dry_param() {
+        local p="$1" old
+        if grub_param_effective "$p"; then
+            ok "${BOLD}${p}${NC} already effective"
+        elif old=$(grub_effective_value "${p%%=*}"); then
+            warn "${BOLD}${p%%=*}=${old%%|*}${NC} would be replaced by ${BOLD}${p}${NC}"
+            has_changes=true
         else
             warn "${BOLD}${p}${NC} would be added"
             has_changes=true
         fi
-    done
+    }
+
+    echo -e "${BOLD}1. amdgpu recovery${NC}"
+    dry_param "amdgpu.lockup_timeout=10000"
+    dry_param "amdgpu.gpu_recovery=1"
     echo ""
 
-    # Check C-states
     echo -e "${BOLD}2. Ryzen deep C-state fix${NC}"
-    if has_grub_key_with_value "DEFAULT" "processor.max_cstate" || has_grub_key_with_value "LINUX" "processor.max_cstate"; then
-        ok "${BOLD}processor.max_cstate${NC} already set"
-    else
-        warn "${BOLD}processor.max_cstate=1${NC} would be added"
-        has_changes=true
-    fi
-    if has_grub_param "DEFAULT" "idle=nomwait" || has_grub_param "LINUX" "idle=nomwait"; then
-        ok "${BOLD}idle=nomwait${NC} already set"
-    else
-        warn "${BOLD}idle=nomwait${NC} would be added"
-        has_changes=true
-    fi
+    dry_param "processor.max_cstate=1"
+    dry_param "idle=nomwait"
     echo ""
 
-    # Check NVMe
     echo -e "${BOLD}3. NVMe power save fix${NC}"
-    if has_grub_param "DEFAULT" "nvme_core.default_ps_max_latency_us=0" || has_grub_param "LINUX" "nvme_core.default_ps_max_latency_us=0"; then
-        ok "${BOLD}nvme_core.default_ps_max_latency_us=0${NC} already set"
-    else
-        warn "${BOLD}nvme_core.default_ps_max_latency_us=0${NC} would be added"
-        has_changes=true
-    fi
+    dry_param "nvme_core.default_ps_max_latency_us=0"
     echo ""
 
-    # Check panic settings
     echo -e "${BOLD}4. panic behavior${NC}"
-    for key in "kernel.softlockup_panic=1" "kernel.hardlockup_panic=1" "kernel.hung_task_panic=1" "kernel.panic_on_oops=1"; do
-        local k="${key%=*}"
-        local v="${key#*=}"
-        local cur
-        cur=$(read_sysctl_val "$k")
+    local key k v cur
+    for key in "kernel.softlockup_panic=1" "kernel.hardlockup_panic=1" "kernel.hung_task_panic=1" "kernel.panic_on_oops=1" "kernel.panic=10"; do
+        k="${key%=*}"
+        v="${key#*=}"
+        if ! sysctl_exists "$k"; then
+            info "${BOLD}${k}${NC} not available on this kernel (would be skipped)"
+            continue
+        fi
+        cur=$(read_sysctl_val "$k" | head -1)
         if [ "$cur" = "$v" ]; then
             ok "${BOLD}${k}${NC} = ${v} (already set)"
         else
@@ -621,15 +973,12 @@ dry_run() {
             has_changes=true
         fi
     done
-
-    if has_grub_param "LINUX" "panic=10"; then
-        ok "${BOLD}panic=10${NC} already in GRUB_CMDLINE_LINUX"
-    else
-        warn "${BOLD}panic=10${NC} would be added to GRUB_CMDLINE_LINUX"
-        has_changes=true
-    fi
+    dry_param "panic=10"
     echo ""
 
+    if [ ! -f "$GRUB_FILE" ]; then
+        info "$GRUB_FILE not present: boot parameters would have to be added manually."
+    fi
     if [ "$has_changes" = true ]; then
         echo -e "  ${YELLOW}Changes needed. Run with --fix-all to apply.${NC}"
     else
@@ -651,15 +1000,15 @@ show_help() {
     echo "  --disable-nvme-power-save Set nvme_core.default_ps_max_latency_us=0"
     echo "  --disable-deep-cstates    Add processor.max_cstate=1 + idle=nomwait (Ryzen)"
     echo "  --panic-on-lockup         Set softlockup_panic=1, hardlockup_panic=1,"
-    echo "                            hung_task_panic=1 (sysctl live + persisted),"
-    echo "                            panic=10 (GRUB)"
+    echo "                            hung_task_panic=1, panic_on_oops=1, kernel.panic=10"
+    echo "                            (sysctl live + persisted), panic=10 (GRUB)"
     echo "  --fix-all                 Apply all four above (with confirmation prompt)"
     echo "  --dry-run                 Show what --fix-all would do without changing anything"
     echo ""
     echo "Targeted experiments (one variable at a time, NOT in --fix-all):"
     echo "  --disable-cpu-boost       Turbo boost off now + persist via systemd unit"
     echo "                            (mitigation/test for HW marginality under boost transients)"
-    echo "  --enable-cpu-boost        Re-enable turbo boost, remove persistence"
+    echo "  --enable-cpu-boost        Restore the previous boost state, remove persistence"
     echo "  --enable-iommu-strict     GRUB iommu.strict=1 — rogue device DMA becomes"
     echo "                            visible AMD-Vi IO_PAGE_FAULTs instead of silent corruption"
     echo "  --relax-panic             Revert panic-on-lockup posture once the system is"
@@ -672,86 +1021,74 @@ show_help() {
     echo "  diag-harden.sh --dry-run"
     echo "  diag-harden.sh --fix-all"
     echo ""
-    echo "After --fix-all, run:"
-    echo "  sudo update-grub && sudo reboot"
+    echo "GRUB edits keep a timestamped backup next to /etc/default/grub. After"
+    echo "editing, regenerate the boot configuration ($(grub_update_hint)) and reboot."
 }
 
 # ---- Main ----
 
-case "${1:-}" in
-    --status)
-        show_status
-        ;;
-    --enable-amdgpu-recovery)
-        check_sudo
-        GRUB_UPDATED=false
-        apply_amdgpu_recovery
-        if [ "$GRUB_UPDATED" = true ]; then
-            echo ""
-            echo -e "  ${YELLOW}Run${NC} sudo update-grub ${YELLOW}then reboot to apply.${NC}"
-        fi
-        ;;
-    --disable-nvme-power-save)
-        check_sudo
-        GRUB_UPDATED=false
-        apply_nvme_power_save
-        if [ "$GRUB_UPDATED" = true ]; then
-            echo ""
-            echo -e "  ${YELLOW}Run${NC} sudo update-grub ${YELLOW}then reboot to apply.${NC}"
-        fi
-        ;;
-    --panic-on-lockup)
-        check_sudo
-        GRUB_UPDATED=false
-        apply_panic_on_lockup
-        if [ "$GRUB_UPDATED" = true ]; then
-            echo ""
-            echo -e "  ${YELLOW}Run${NC} sudo update-grub ${YELLOW}then reboot to apply.${NC}"
-        fi
-        ;;
-    --disable-deep-cstates)
-        check_sudo
-        GRUB_UPDATED=false
-        apply_disable_deep_cstates
-        if [ "$GRUB_UPDATED" = true ]; then
-            echo ""
-            echo -e "  ${YELLOW}Run${NC} sudo update-grub ${YELLOW}then reboot to apply.${NC}"
-        fi
-        ;;
-    --disable-cpu-boost)
-        check_sudo
-        apply_disable_cpu_boost
-        ;;
-    --enable-cpu-boost)
-        check_sudo
-        apply_enable_cpu_boost
-        ;;
-    --enable-iommu-strict)
-        check_sudo
-        GRUB_UPDATED=false
-        apply_iommu_strict
-        if [ "$GRUB_UPDATED" = true ]; then
-            echo ""
-            echo -e "  ${YELLOW}Run${NC} sudo update-grub ${YELLOW}then reboot to apply.${NC}"
-        fi
-        ;;
-    --relax-panic)
-        check_sudo
-        apply_relax_panic
-        ;;
-    --fix-all)
-        check_sudo
-        apply_fix_all
-        ;;
-    --dry-run)
-        dry_run
-        ;;
-    --help|-h)
-        show_help
-        ;;
-    *)
-        echo "Usage: $0 [--status | --dry-run | --fix-all | --enable-amdgpu-recovery | --disable-nvme-power-save | --disable-deep-cstates | --panic-on-lockup | --disable-cpu-boost | --enable-cpu-boost | --enable-iommu-strict | --relax-panic]"
-        echo "Try: $0 --help"
-        exit 1
-        ;;
-esac
+run_grub_action() {
+    # run_grub_action <apply-function>
+    GRUB_UPDATED=false
+    "$1"
+    print_next_steps
+}
+
+main() {
+    case "${1:-}" in
+        --status)
+            show_status
+            ;;
+        --enable-amdgpu-recovery)
+            check_sudo "$1"
+            run_grub_action apply_amdgpu_recovery
+            ;;
+        --disable-nvme-power-save)
+            check_sudo "$1"
+            run_grub_action apply_nvme_power_save
+            ;;
+        --panic-on-lockup)
+            check_sudo "$1"
+            run_grub_action apply_panic_on_lockup
+            ;;
+        --disable-deep-cstates)
+            check_sudo "$1"
+            run_grub_action apply_disable_deep_cstates
+            ;;
+        --disable-cpu-boost)
+            check_sudo "$1"
+            apply_disable_cpu_boost
+            ;;
+        --enable-cpu-boost)
+            check_sudo "$1"
+            apply_enable_cpu_boost
+            ;;
+        --enable-iommu-strict)
+            check_sudo "$1"
+            run_grub_action apply_iommu_strict
+            ;;
+        --relax-panic)
+            check_sudo "$1"
+            apply_relax_panic
+            ;;
+        --fix-all)
+            check_sudo "$1"
+            apply_fix_all
+            ;;
+        --dry-run)
+            dry_run
+            ;;
+        --help|-h)
+            show_help
+            ;;
+        *)
+            echo "Usage: $0 [--status | --dry-run | --fix-all | --enable-amdgpu-recovery | --disable-nvme-power-save | --disable-deep-cstates | --panic-on-lockup | --disable-cpu-boost | --enable-cpu-boost | --enable-iommu-strict | --relax-panic]"
+            echo "Try: $0 --help"
+            exit 1
+            ;;
+    esac
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi

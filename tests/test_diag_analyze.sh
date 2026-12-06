@@ -1889,6 +1889,23 @@ test_cli_boot_resolves_session() {
     test_end
 }
 
+test_dmesg_rcv_timestamp_preferred_and_stripped() {
+    test_start "grep_dmesg uses @rcv= for time correlation and strips it"
+    source_deps
+    local freeze_ts
+    freeze_ts=$(date -d "2026-06-12T10:00:00+00:00" +%s)
+    # kernel stamp drifted (days old) but receive time is 1 minute before freeze
+    write_to_segment "dmesg" "20260612_100000" "D: 2026-06-01T00:00:00,000000+00:00 Out of memory: Killed process 1 (a) @rcv=$((freeze_ts - 60)).123"
+    write_to_segment "dmesg" "20260612_100000" "D: 2026-06-12T09:59:00,000000+00:00 Out of memory: Killed process 2 (b) @rcv=$((freeze_ts + 7200)).5"
+    touch_segment_mtime "dmesg" "20260612_100000" "$((freeze_ts + 30))"
+    local result
+    result=$(grep_dmesg "Out of memory" "$freeze_ts")
+    assert_contains "$result" "process 1" "rcv time inside window" || { test_end; return 1; }
+    assert_not_contains "$result" "process 2" "rcv time after freeze" || { test_end; return 1; }
+    assert_not_contains "$result" "@rcv=" "suffix stripped from evidence"
+    test_end
+}
+
 # ═══════════════════════════════════════════════════════════════════
 #  RUN
 # ═══════════════════════════════════════════════════════════════════

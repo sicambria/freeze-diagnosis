@@ -1,1172 +1,505 @@
 #!/bin/bash
-# Unit tests for diag-harden.sh
+# Tests for diag-harden.sh — they source and run the REAL script.
+# Every system path is redirected into the per-test temp dir and privileged
+# operations go through a mock (FD_SUDO), so nothing outside it is touched.
 source "$(dirname "$0")/test_runner.sh"
 
-SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-PROJECT_ROOT="$SCRIPT_DIR"
+HARDEN_SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/diag-harden.sh"
 
-# ── Helper: define key functions from diag-harden.sh ─────────────
-# These are verbatim copies of the functions in diag-harden.sh, used
-# for isolated unit testing without sourcing the full script.
-
-GRUB_FILE=""
-SYSCTL_FILE=""
-BOOST_PATH=""
-SYSCTL_ENTRIES=""
-
-read_grub_cmdline() {
-    local which="${1:-DEFAULT}"
-    local var
-    case "$which" in
-        DEFAULT) var="GRUB_CMDLINE_LINUX_DEFAULT" ;;
-        LINUX)   var="GRUB_CMDLINE_LINUX" ;;
-        *)       var="GRUB_CMDLINE_LINUX_${which}" ;;
-    esac
-    grep "^${var}=" "$GRUB_FILE" 2>/dev/null | sed 's/^[^=]*=//; s/"//g' || echo ""
-}
-
-has_grub_param() {
-    local which="$1" param="$2"
-    local line
-    line=$(read_grub_cmdline "$which")
-    local _had_noglob; shopt -qo noglob && _had_noglob=true || _had_noglob=false
-    set -f
-    local w
-    for w in $line; do
-        [ "$w" = "$param" ] && { $_had_noglob || set +f; return 0; }
-    done
-    $_had_noglob || set +f
-    return 1
-}
-
-has_grub_key_with_value() {
-    local which="$1" key="$2"
-    local line
-    line=$(read_grub_cmdline "$which")
-    local _had_noglob; shopt -qo noglob && _had_noglob=true || _had_noglob=false
-    set -f
-    local w
-    for w in $line; do
-        case "$w" in
-            "$key="*) { $_had_noglob || set +f; return 0; } ;;
-        esac
-    done
-    $_had_noglob || set +f
-    return 1
-}
-
-grub_key_value() {
-    local which="$1" key="$2"
-    local line
-    line=$(read_grub_cmdline "$which")
-    local _had_noglob; shopt -qo noglob && _had_noglob=true || _had_noglob=false
-    set -f
-    local w
-    for w in $line; do
-        case "$w" in
-            "$key="*) echo "${w#*=}"; $_had_noglob || set +f; return 0 ;;
-        esac
-    done
-    $_had_noglob || set +f
-    return 1
-}
-
-add_grub_params() {
-    local which="$1" desc="$2"
-    shift 2
-    local params=("$@")
-    local current
-    current=$(read_grub_cmdline "$which")
-    local changed=false
-
-    local new_line="$current"
-    for p in "${params[@]}"; do
-        if has_grub_param "$which" "$p"; then
-            :
-        else
-            new_line="$new_line $p"
-            changed=true
-        fi
-    done
-
-    if [ "$changed" = false ]; then
+# Mock privileged runner: sysctl -w writes into the fake /proc/sys; others run
+# directly (they only ever target temp paths).
+mock_root() {
+    echo "$*" >> "$H_DIR/root_calls"
+    if [ "$1" = "sysctl" ] && [ "$2" = "-w" ]; then
+        local kv="$3" key val
+        key="${kv%%=*}"; val="${kv#*=}"
+        [ -e "$FD_PROC_SYS/${key//.//}" ] || return 255
+        echo "$val" > "$FD_PROC_SYS/${key//.//}"
         return 0
     fi
-
-    new_line="${new_line# }"
-    return 0
+    "$@"
 }
-
-install_sysctl_file() {
-    if [ -n "${SYSCTL_ENTRIES:-}" ]; then
-        local persisted
-        persisted=$(cat "$SYSCTL_FILE" 2>/dev/null || echo "")
-        local needs_update=false
-        while IFS= read -r line; do
-            [ -z "$line" ] && continue
-            if ! printf '%s\n' "$persisted" | grep -qxF "$line"; then
-                needs_update=true
-            fi
-        done < <(printf '%b\n' "$SYSCTL_ENTRIES")
-
-        if [ "$needs_update" = true ]; then
-            printf '%b\n' "$SYSCTL_ENTRIES" > "$SYSCTL_FILE" 2>/dev/null
-        fi
-    fi
-}
-
-# ── test: read_grub_cmdline ──────────────────────────────────────
-
-test_read_grub_cmdline_default() {
-    test_start "read_grub_cmdline DEFAULT reads GRUB_CMDLINE_LINUX_DEFAULT"
-
-    local mock_grub="$TEST_DIR/etc/default/grub"
-    mkdir -p "$(dirname "$mock_grub")"
-    echo 'GRUB_CMDLINE_LINUX_DEFAULT="quiet splash"' > "$mock_grub"
-    GRUB_FILE="$mock_grub"
-
-    local val; val=$(read_grub_cmdline DEFAULT)
-    assert_eq "quiet splash" "$val" "should read DEFAULT without quotes"
-
-    test_end
-}
-
-test_read_grub_cmdline_linux() {
-    test_start "read_grub_cmdline LINUX reads GRUB_CMDLINE_LINUX"
-
-    local mock_grub="$TEST_DIR/etc/default/grub"
-    mkdir -p "$(dirname "$mock_grub")"
-    cat > "$mock_grub" <<'EOF'
-GRUB_CMDLINE_LINUX_DEFAULT="quiet splash"
-GRUB_CMDLINE_LINUX="panic=10"
-EOF
-    GRUB_FILE="$mock_grub"
-
-    local val; val=$(read_grub_cmdline LINUX)
-    assert_eq "panic=10" "$val" "should read LINUX without quotes"
-
-    test_end
-}
-
-test_read_grub_cmdline_missing_file() {
-    test_start "read_grub_cmdline returns empty for missing file"
-
-    GRUB_FILE="/nonexistent/grub/file"
-
-    local val; val=$(read_grub_cmdline DEFAULT)
-    assert_empty "$val" "should return empty for missing file"
-
-    test_end
-}
-
-test_read_grub_cmdline_missing_key() {
-    test_start "read_grub_cmdline returns empty for missing key"
-
-    local mock_grub="$TEST_DIR/etc/default/grub"
-    mkdir -p "$(dirname "$mock_grub")"
-    echo 'SOME_OTHER_VAR="value"' > "$mock_grub"
-    GRUB_FILE="$mock_grub"
-
-    local val; val=$(read_grub_cmdline DEFAULT)
-    assert_empty "$val" "should return empty for missing key"
-
-    test_end
-}
-
-test_read_grub_cmdline_custom() {
-    test_start "read_grub_cmdline handles custom suffix"
-
-    local mock_grub="$TEST_DIR/etc/default/grub"
-    mkdir -p "$(dirname "$mock_grub")"
-    echo 'GRUB_CMDLINE_LINUX_TEST="custom_val"' > "$mock_grub"
-    GRUB_FILE="$mock_grub"
-
-    local val; val=$(read_grub_cmdline TEST)
-    assert_eq "custom_val" "$val" "should handle custom suffix"
-
-    test_end
-}
-
-# ── test: has_grub_param ─────────────────────────────────────────
-
-test_has_grub_param_true() {
-    test_start "has_grub_param returns 0 when param present"
-
-    local mock_grub="$TEST_DIR/etc/default/grub"
-    mkdir -p "$(dirname "$mock_grub")"
-    echo 'GRUB_CMDLINE_LINUX_DEFAULT="quiet splash amdgpu.lockup_timeout=10000"' > "$mock_grub"
-    GRUB_FILE="$mock_grub"
-
-    has_grub_param DEFAULT "amdgpu.lockup_timeout=10000"
-    local rc=$?
-    assert_eq 0 $rc "should find present param"
-
-    test_end
-}
-
-test_has_grub_param_false() {
-    test_start "has_grub_param returns 1 when param absent"
-
-    local mock_grub="$TEST_DIR/etc/default/grub"
-    mkdir -p "$(dirname "$mock_grub")"
-    echo 'GRUB_CMDLINE_LINUX_DEFAULT="quiet splash"' > "$mock_grub"
-    GRUB_FILE="$mock_grub"
-
-    has_grub_param DEFAULT "amdgpu.lockup_timeout=10000"
-    local rc=$?
-    assert_eq 1 $rc "should not find absent param"
-
-    test_end
-}
-
-test_has_grub_param_multiple_whitespace() {
-    test_start "has_grub_param handles extra whitespace"
-
-    local mock_grub="$TEST_DIR/etc/default/grub"
-    mkdir -p "$(dirname "$mock_grub")"
-    echo 'GRUB_CMDLINE_LINUX_DEFAULT="quiet   splash   panic=10"' > "$mock_grub"
-    GRUB_FILE="$mock_grub"
-
-    has_grub_param DEFAULT "panic=10"
-    local rc=$?
-    assert_eq 0 $rc "should find param with multiple spaces"
-
-    test_end
-}
-
-# ── test: has_grub_key_with_value ────────────────────────────────
-
-test_has_grub_key_with_value_true() {
-    test_start "has_grub_key_with_value detects key=value"
-
-    local mock_grub="$TEST_DIR/etc/default/grub"
-    mkdir -p "$(dirname "$mock_grub")"
-    echo 'GRUB_CMDLINE_LINUX_DEFAULT="amdgpu.lockup_timeout=10000 quiet"' > "$mock_grub"
-    GRUB_FILE="$mock_grub"
-
-    has_grub_key_with_value DEFAULT "amdgpu.lockup_timeout"
-    local rc=$?
-    assert_eq 0 $rc "should detect key=value"
-
-    test_end
-}
-
-test_has_grub_key_with_value_false() {
-    test_start "has_grub_key_with_value returns 1 for absent key"
-
-    local mock_grub="$TEST_DIR/etc/default/grub"
-    mkdir -p "$(dirname "$mock_grub")"
-    echo 'GRUB_CMDLINE_LINUX_DEFAULT="quiet splash"' > "$mock_grub"
-    GRUB_FILE="$mock_grub"
-
-    has_grub_key_with_value DEFAULT "nonexistent_key"
-    local rc=$?
-    assert_eq 1 $rc "should not find absent key"
-
-    test_end
-}
-
-# ── test: grub_key_value ─────────────────────────────────────────
-
-test_grub_key_value() {
-    test_start "grub_key_value returns value for key"
-
-    local mock_grub="$TEST_DIR/etc/default/grub"
-    mkdir -p "$(dirname "$mock_grub")"
-    echo 'GRUB_CMDLINE_LINUX_DEFAULT="processor.max_cstate=1 quiet"' > "$mock_grub"
-    GRUB_FILE="$mock_grub"
-
-    local val; val=$(grub_key_value DEFAULT "processor.max_cstate")
-    assert_eq "1" "$val" "should return value for key"
-
-    test_end
-}
-
-test_grub_key_value_missing() {
-    test_start "grub_key_value returns empty for missing key"
-
-    local mock_grub="$TEST_DIR/etc/default/grub"
-    mkdir -p "$(dirname "$mock_grub")"
-    echo 'GRUB_CMDLINE_LINUX_DEFAULT="quiet splash"' > "$mock_grub"
-    GRUB_FILE="$mock_grub"
-
-    local val; val=$(grub_key_value DEFAULT "processor.max_cstate" 2>/dev/null) || true
-    assert_empty "$val" "should return empty for missing key"
-
-    test_end
-}
-
-# ── test: add_grub_params (logic before sudo) ────────────────────
-
-test_add_grub_params_noop_when_present() {
-    test_start "add_grub_params skips when all params present"
-
-    local mock_grub="$TEST_DIR/etc/default/grub"
-    mkdir -p "$(dirname "$mock_grub")"
-    echo 'GRUB_CMDLINE_LINUX_DEFAULT="quiet splash amdgpu.lockup_timeout=10000 amdgpu.gpu_recovery=1"' > "$mock_grub"
-    GRUB_FILE="$mock_grub"
-
-    local original_content
-    original_content=$(cat "$mock_grub")
-
-    add_grub_params "DEFAULT" "test" "amdgpu.lockup_timeout=10000" "amdgpu.gpu_recovery=1"
-    local rc=$?
-    assert_eq 0 $rc "should return 0 when params present" || { test_end; return 1; }
-
-    local new_content; new_content=$(cat "$mock_grub")
-    assert_eq "$original_content" "$new_content" "file should not change"
-
-    test_end
-}
-
-test_add_grub_params_adds_new() {
-    test_start "add_grub_params builds new line with added params"
-
-    local mock_grub="$TEST_DIR/etc/default/grub"
-    mkdir -p "$(dirname "$mock_grub")"
-    echo 'GRUB_CMDLINE_LINUX_DEFAULT="quiet splash"' > "$mock_grub"
-    GRUB_FILE="$mock_grub"
-
-    add_grub_params "DEFAULT" "test" "amdgpu.lockup_timeout=10000"
-    local rc=$?
-    assert_eq 0 $rc "should return 0"
-
-    test_end
-}
-
-test_add_grub_params_partial_update() {
-    test_start "add_grub_params adds only missing params"
-
-    local mock_grub="$TEST_DIR/etc/default/grub"
-    mkdir -p "$(dirname "$mock_grub")"
-    echo 'GRUB_CMDLINE_LINUX_DEFAULT="quiet splash amdgpu.lockup_timeout=10000"' > "$mock_grub"
-    GRUB_FILE="$mock_grub"
-
-    local original_content
-    original_content=$(cat "$mock_grub")
-
-    add_grub_params "DEFAULT" "test" "amdgpu.lockup_timeout=10000" "amdgpu.gpu_recovery=1"
-    local rc=$?
-    assert_eq 0 $rc "should return 0" || { test_end; return 1; }
-
-    local new_content; new_content=$(cat "$mock_grub")
-    assert_eq "$original_content" "$new_content" "file should not change (sudo not called)"
-
-    test_end
-}
-
-# ── test: install_sysctl_file (logic before sudo) ────────────────
-
-test_install_sysctl_file_persists() {
-    test_start "install_sysctl_file writes new entries"
-
-    SYSCTL_FILE="$TEST_DIR/etc/sysctl.d/99-freeze.conf"
-    mkdir -p "$(dirname "$SYSCTL_FILE")"
-    SYSCTL_ENTRIES="kernel.softlockup_panic=1\nkernel.hardlockup_panic=1\n"
-
-    install_sysctl_file
-
-    assert_file_exists "$SYSCTL_FILE" "sysctl file should exist" || { test_end; return 1; }
-    local content; content=$(cat "$SYSCTL_FILE")
-    assert_contains "$content" "kernel.softlockup_panic=1" "should persist first entry" || { test_end; return 1; }
-    assert_contains "$content" "kernel.hardlockup_panic=1" "should persist second entry"
-
-    test_end
-}
-
-test_install_sysctl_file_skips_when_present() {
-    test_start "install_sysctl_file skips when entries already persisted"
-
-    SYSCTL_FILE="$TEST_DIR/etc/sysctl.d/99-freeze.conf"
-    mkdir -p "$(dirname "$SYSCTL_FILE")"
-    printf 'kernel.softlockup_panic=1\nkernel.hardlockup_panic=1\n' > "$SYSCTL_FILE"
-    local mtime_before; mtime_before=$(stat -c %Y "$SYSCTL_FILE" 2>/dev/null)
-
-    sleep 0.1
-    SYSCTL_ENTRIES="kernel.softlockup_panic=1\nkernel.hardlockup_panic=1\n"
-    install_sysctl_file
-
-    local mtime_after; mtime_after=$(stat -c %Y "$SYSCTL_FILE" 2>/dev/null)
-    assert_eq "$mtime_before" "$mtime_after" "file should not be modified"
-
-    test_end
-}
-
-test_install_sysctl_file_empty_entries() {
-    test_start "install_sysctl_file noops with empty entries"
-
-    SYSCTL_FILE="$TEST_DIR/etc/sysctl.d/99-freeze.conf"
-    mkdir -p "$(dirname "$SYSCTL_FILE")"
-    SYSCTL_ENTRIES=""
-
-    install_sysctl_file
-
-    if [ -f "$SYSCTL_FILE" ]; then
-        local content; content=$(cat "$SYSCTL_FILE")
-        assert_empty "$content" "file should be empty or not exist"
-    fi
-
-    test_end
-}
-
-test_install_sysctl_file_appends_new_entries() {
-    test_start "install_sysctl_file appends only new entries"
-
-    SYSCTL_FILE="$TEST_DIR/etc/sysctl.d/99-freeze.conf"
-    mkdir -p "$(dirname "$SYSCTL_FILE")"
-    echo "kernel.softlockup_panic=1" > "$SYSCTL_FILE"
-
-    SYSCTL_ENTRIES="kernel.softlockup_panic=1\nkernel.hardlockup_panic=1\n"
-    install_sysctl_file
-
-    local content; content=$(cat "$SYSCTL_FILE")
-    assert_contains "$content" "kernel.softlockup_panic=1" "should keep existing" || { test_end; return 1; }
-    assert_contains "$content" "kernel.hardlockup_panic=1" "should append new"
-
-    test_end
-}
-
-# ── test: check_sudo ─────────────────────────────────────────────
-
-test_check_sudo_check_exists() {
-    test_start "check_sudo logic correctly checks sudo"
-
-    # Test that the function exists in the source
-    local func_def
-    func_def=$(grep -n '^check_sudo()' "$PROJECT_ROOT/diag-harden.sh" | head -1)
-    assert_not_empty "$func_def" "check_sudo function should exist in diag-harden.sh" || { test_end; return 1; }
-
-    local func_body
-    func_body=$(sed -n '/^check_sudo()/,/^}/p' "$PROJECT_ROOT/diag-harden.sh" 2>/dev/null)
-    assert_contains "$func_body" "sudo -n true" "check_sudo should use sudo -n true"
-
-    test_end
-}
-
-# ── test: show_status ────────────────────────────────────────────
-
-test_show_status_output() {
-    test_start "show_status function exists and produces output"
-
-    local func_def
-    func_def=$(grep -n '^show_status()' "$PROJECT_ROOT/diag-harden.sh" | head -1)
-    assert_not_empty "$func_def" "show_status function should exist" || { test_end; return 1; }
-
-    local func_body
-    func_body=$(sed -n '/^show_status()/,/^}/p' "$PROJECT_ROOT/diag-harden.sh" 2>/dev/null)
-    assert_contains "$func_body" "GRUB_CMDLINE_LINUX" "show_status should reference GRUB" || { test_end; return 1; }
-    assert_contains "$func_body" "sysctl" "show_status should reference sysctl"
-
-    test_end
-}
-
-# ── test: dry_run ────────────────────────────────────────────────
-
-test_dry_run_output() {
-    test_start "dry_run function exists with check logic"
-
-    local func_def
-    func_def=$(grep -n '^dry_run()' "$PROJECT_ROOT/diag-harden.sh" | head -1)
-    assert_not_empty "$func_def" "dry_run function should exist" || { test_end; return 1; }
-
-    local func_body
-    func_body=$(sed -n '/^dry_run()/,/^}/p' "$PROJECT_ROOT/diag-harden.sh" 2>/dev/null)
-    assert_contains "$func_body" "has_grub_param" "dry_run should check grub params" || { test_end; return 1; }
-    assert_contains "$func_body" "read_sysctl_val" "dry_run should check sysctl"
-
-    test_end
-}
-
-# ── test: show_help ──────────────────────────────────────────────
-
-test_show_help_output() {
-    test_start "diag-harden.sh --help shows usage text"
-
-    local output
-    output=$(bash "$PROJECT_ROOT/diag-harden.sh" --help 2>&1)
-    assert_contains "$output" "Usage:" "should contain usage" || { test_end; return 1; }
-    assert_contains "$output" "--status" "should mention --status" || { test_end; return 1; }
-    assert_contains "$output" "--fix-all" "should mention --fix-all" || { test_end; return 1; }
-    assert_contains "$output" "--dry-run" "should mention --dry-run" || { test_end; return 1; }
-    assert_contains "$output" "--enable-amdgpu-recovery" "should mention recovery" || { test_end; return 1; }
-    assert_contains "$output" "--disable-nvme-power-save" "should mention nvme" || { test_end; return 1; }
-    assert_contains "$output" "--panic-on-lockup" "should mention panic" || { test_end; return 1; }
-    assert_contains "$output" "--disable-deep-cstates" "should mention cstates" || { test_end; return 1; }
-    assert_contains "$output" "--disable-cpu-boost" "should mention boost" || { test_end; return 1; }
-    assert_contains "$output" "--enable-cpu-boost" "should mention enable boost" || { test_end; return 1; }
-    assert_contains "$output" "--enable-iommu-strict" "should mention iommu"
-
-    test_end
-}
-
-# ── test: arg dispatch ──────────────────────────────────────────
-
-test_arg_dispatch_help() {
-    test_start "diag-harden.sh --help exits 0"
-
-    bash "$PROJECT_ROOT/diag-harden.sh" --help >/dev/null 2>&1
-    assert_eq 0 $? "--help should exit 0"
-
-    test_end
-}
-
-test_arg_dispatch_help_short() {
-    test_start "diag-harden.sh -h exits 0"
-
-    bash "$PROJECT_ROOT/diag-harden.sh" -h >/dev/null 2>&1
-    assert_eq 0 $? "-h should exit 0"
-
-    test_end
-}
-
-test_arg_dispatch_invalid() {
-    test_start "diag-harden.sh invalid arg exits 1 with usage"
-
-    local rc output
-    # Capture both output and exit code without || true masking the rc
-    output=$(bash "$PROJECT_ROOT/diag-harden.sh" --nonexistent-flag 2>&1) && rc=$? || rc=$?
-    assert_eq 1 $rc "invalid arg should exit 1" || { test_end; return 1; }
-    assert_contains "$output" "Usage:" "should show usage on invalid arg"
-
-    test_end
-}
-
-test_arg_dispatch_status_no_sudo() {
-    test_start "diag-harden.sh --status does not require sudo"
-
-    # --status should work without sudo (it only reads, never writes)
-    bash "$PROJECT_ROOT/diag-harden.sh" --status >/dev/null 2>&1 || true
-    local rc=$?
-    assert_eq 0 $rc "--status should exit 0 (no sudo needed)"
-
-    test_end
-}
-
-test_arg_dispatch_dry_run() {
-    test_start "diag-harden.sh --dry-run does not require sudo"
-
-    bash "$PROJECT_ROOT/diag-harden.sh" --dry-run >/dev/null 2>&1 || true
-    local rc=$?
-    assert_eq 0 $rc "--dry-run should exit 0 (read-only)"
-
-    test_end
-}
-
-# ── test: apply_* function exits ─────────────────────────────────
-
-test_apply_amdgpu_recovery_exists() {
-    test_start "apply_amdgpu_recovery function exists"
-
-    grep -q '^apply_amdgpu_recovery()' "$PROJECT_ROOT/diag-harden.sh"
-    assert_eq 0 $? "apply_amdgpu_recovery should exist"
-
-    test_end
-}
-
-test_apply_nvme_power_save_exists() {
-    test_start "apply_nvme_power_save function exists"
-
-    grep -q '^apply_nvme_power_save()' "$PROJECT_ROOT/diag-harden.sh"
-    assert_eq 0 $? "apply_nvme_power_save should exist"
-
-    test_end
-}
-
-test_apply_disable_deep_cstates_exists() {
-    test_start "apply_disable_deep_cstates function exists"
-
-    grep -q '^apply_disable_deep_cstates()' "$PROJECT_ROOT/diag-harden.sh"
-    assert_eq 0 $? "apply_disable_deep_cstates should exist"
-
-    test_end
-}
-
-test_apply_panic_on_lockup_exists() {
-    test_start "apply_panic_on_lockup function exists"
-
-    grep -q '^apply_panic_on_lockup()' "$PROJECT_ROOT/diag-harden.sh"
-    assert_eq 0 $? "apply_panic_on_lockup should exist"
-
-    test_end
-}
-
-test_apply_fix_all_exists() {
-    test_start "apply_fix_all function exists"
-
-    grep -q '^apply_fix_all()' "$PROJECT_ROOT/diag-harden.sh"
-    assert_eq 0 $? "apply_fix_all should exist"
-
-    test_end
-}
-
-# ── test: GRUB param matching edge cases ─────────────────────────
-
-test_has_grub_param_exact_match() {
-    test_start "has_grub_param matches exact params not substrings"
-
-    local mock_grub="$TEST_DIR/etc/default/grub"
-    mkdir -p "$(dirname "$mock_grub")"
-    echo 'GRUB_CMDLINE_LINUX_DEFAULT="panic=10 panic=100"' > "$mock_grub"
-    GRUB_FILE="$mock_grub"
-
-    has_grub_param DEFAULT "panic=10"
-    assert_eq 0 $? "should find exact panic=10" || { test_end; return 1; }
-
-    has_grub_param DEFAULT "panic=100"
-    assert_eq 0 $? "should find exact panic=100" || { test_end; return 1; }
-
-    has_grub_param DEFAULT "panic=1"
-    assert_eq 1 $? "should not match substring panic=1"
-
-    test_end
-}
-
-test_grub_key_value_exact_key() {
-    test_start "grub_key_value returns correct value with similar keys"
-
-    local mock_grub="$TEST_DIR/etc/default/grub"
-    mkdir -p "$(dirname "$mock_grub")"
-    echo 'GRUB_CMDLINE_LINUX_DEFAULT="processor.max_cstate=1 processor.max_cstate=2 quiet"' > "$mock_grub"
-    GRUB_FILE="$mock_grub"
-
-    # Returns first match (word iteration order)
-    local val; val=$(grub_key_value DEFAULT "processor.max_cstate")
-    assert_eq "1" "$val" "should return value from first matching key=value pair"
-
-    test_end
-}
-
-# ── Helper: write-capable add_grub_params for apply_* tests ─────
-
-_add_grub_params_write() {
-    local which="$1" desc="$2"
-    shift 2
-    local params=("$@")
-    local current
-    current=$(read_grub_cmdline "$which")
-    local changed=false
-
-    local new_line="$current"
-    for p in "${params[@]}"; do
-        if has_grub_param "$which" "$p"; then
-            :
-        else
-            new_line="$new_line $p"
-            changed=true
-        fi
+mock_systemctl() { echo "systemctl $*" >> "$H_DIR/systemctl_calls"; return 0; }
+
+# Sets up the sandbox and sources the real script.
+setup_harden() {
+    H_DIR="$TEST_DIR/h"
+    mkdir -p "$H_DIR/etc" "$H_DIR/sys/kernel" "$H_DIR/sysd"
+    export FD_GRUB_FILE="$H_DIR/etc/grub"
+    export FD_SYSCTL_FILE="$H_DIR/sysd/99-zz-freeze-diag.conf"
+    export FD_SYSCTL_FILE_LEGACY="$H_DIR/sysd/99-freeze.conf"
+    export FD_SYSCTL_CONF="$H_DIR/sysctl.conf"
+    export FD_PROC_SYS="$H_DIR/sys"
+    export FD_PROC_CMDLINE="$H_DIR/cmdline"
+    export FD_BOOST_PATH="$H_DIR/boost"
+    export FD_BOOST_UNIT="$H_DIR/disable-cpu-boost.service"
+    export FD_BOOST_STATE="$H_DIR/state/cpu-boost.prior"
+    export FD_SUDO=mock_root
+    export FD_SYSTEMCTL=mock_systemctl
+    local k
+    for k in softlockup_panic hardlockup_panic hung_task_panic panic_on_oops panic; do
+        echo 0 > "$FD_PROC_SYS/kernel/$k"
     done
-
-    if [ "$changed" = false ]; then
-        return 0
-    fi
-
-    new_line="${new_line# }"
-    local var="GRUB_CMDLINE_LINUX_${which}"
-    if grep -q "^${var}=" "$GRUB_FILE" 2>/dev/null; then
-        sed -i "s/^${var}=.*/${var}=\"${new_line}\"/" "$GRUB_FILE"
-    else
-        echo "${var}=\"${new_line}\"" >> "$GRUB_FILE"
-    fi
+    echo "quiet" > "$FD_PROC_CMDLINE"
+    source "$HARDEN_SCRIPT"
 }
 
-# ── Extracted apply_* functions (behavioral, no sudo) ──────────
+write_grub() {
+    printf '%s\n' "$@" > "$FD_GRUB_FILE"
+}
 
-extracted_apply_amdgpu_recovery() {
-    local all_present=true
-    for p in "amdgpu.lockup_timeout=10000" "amdgpu.gpu_recovery=1"; do
-        if ! has_grub_param "DEFAULT" "$p" && ! has_grub_param "LINUX" "$p"; then
-            all_present=false
-            break
-        fi
+strip_ansi() { sed 's/\x1b\[[0-9;]*m//g'; }
+
+# ── source guard / safety ────────────────────────────────────────
+
+test_sourcing_does_not_run_main() {
+    test_start "sourcing diag-harden.sh does not execute anything"
+    setup_harden
+    assert_empty "$(cat "$H_DIR/root_calls" 2>/dev/null)" "no privileged call on source"
+    test_end
+}
+
+test_unknown_option_exits_1() {
+    test_start "unknown option prints usage and exits 1"
+    setup_harden
+    local rc=0 out
+    out=$(bash "$HARDEN_SCRIPT" --bogus 2>&1) || rc=$?
+    assert_eq 1 "$rc" || { test_end; return 1; }
+    assert_contains "$out" "Usage:"
+    test_end
+}
+
+test_help() {
+    test_start "--help shows modes"
+    setup_harden
+    local out
+    out=$(bash "$HARDEN_SCRIPT" --help 2>&1)
+    assert_contains "$out" "--fix-all" || { test_end; return 1; }
+    assert_contains "$out" "--relax-panic"
+    test_end
+}
+
+# ── GRUB parsing ─────────────────────────────────────────────────
+
+test_parse_quoted_values_and_comments() {
+    test_start "read_grub_cmdline handles double/single quotes and comments"
+    setup_harden
+    write_grub 'GRUB_CMDLINE_LINUX_DEFAULT='"'"'quiet splash'"'"'  # keep me' \
+               'GRUB_CMDLINE_LINUX="resume=/dev/nvme0n1p3 a&b"  # note'
+    assert_eq "quiet splash" "$(read_grub_cmdline DEFAULT)" || { test_end; return 1; }
+    assert_eq "resume=/dev/nvme0n1p3 a&b" "$(read_grub_cmdline LINUX)"
+    test_end
+}
+
+test_parse_escaped_quotes_preserved() {
+    test_start "read_grub_cmdline keeps escaped quotes inside the value"
+    setup_harden
+    write_grub 'GRUB_CMDLINE_LINUX="acpi_osi=\"Windows 2020\" quiet"'
+    assert_contains "$(read_grub_cmdline LINUX)" 'acpi_osi=\"Windows'
+    test_end
+}
+
+test_parse_commented_out_ignored() {
+    test_start "commented-out assignments are ignored"
+    setup_harden
+    write_grub '#GRUB_CMDLINE_LINUX_DEFAULT="old"' 'GRUB_CMDLINE_LINUX_DEFAULT="new"'
+    assert_eq "new" "$(read_grub_cmdline DEFAULT)"
+    test_end
+}
+
+test_parse_self_reference() {
+    test_start "self-referencing assignment resolves to the combined value"
+    setup_harden
+    write_grub 'GRUB_CMDLINE_LINUX_DEFAULT="quiet"' 'GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT splash"'
+    assert_eq "quiet splash" "$(read_grub_cmdline DEFAULT)"
+    test_end
+}
+
+test_effective_value_last_wins() {
+    test_start "grub_effective_value: DEFAULT (emitted later) beats LINUX"
+    setup_harden
+    write_grub 'GRUB_CMDLINE_LINUX="panic=0"' 'GRUB_CMDLINE_LINUX_DEFAULT="panic=10"'
+    grub_load
+    local r
+    r=$(grub_effective_value panic)
+    assert_eq "10|GRUB_CMDLINE_LINUX_DEFAULT" "$r"
+    test_end
+}
+
+# ── GRUB editing ─────────────────────────────────────────────────
+
+test_add_params_appends_and_keeps_rest_and_comment() {
+    test_start "add_grub_params appends, keeping quote style and trailing comment"
+    setup_harden
+    write_grub "GRUB_DEFAULT=0" "GRUB_CMDLINE_LINUX_DEFAULT='quiet splash resume=/dev/nvme0n1p3 a&b'  # mine" 'GRUB_CMDLINE_LINUX=""'
+    add_grub_params DEFAULT "test" "amdgpu.gpu_recovery=1" >/dev/null
+    local content
+    content=$(cat "$FD_GRUB_FILE")
+    assert_contains "$content" "GRUB_CMDLINE_LINUX_DEFAULT='quiet splash resume=/dev/nvme0n1p3 a&b amdgpu.gpu_recovery=1'  # mine" || { test_end; return 1; }
+    assert_contains "$content" "GRUB_DEFAULT=0" || { test_end; return 1; }
+    assert_eq true "$GRUB_UPDATED"
+    test_end
+}
+
+test_add_params_missing_variable_is_created() {
+    test_start "add_grub_params creates a missing GRUB_CMDLINE_LINUX_DEFAULT line"
+    setup_harden
+    write_grub 'GRUB_CMDLINE_LINUX="rhgb quiet"'
+    add_grub_params DEFAULT "test" "amdgpu.gpu_recovery=1" >/dev/null
+    assert_contains "$(cat "$FD_GRUB_FILE")" 'GRUB_CMDLINE_LINUX_DEFAULT="amdgpu.gpu_recovery=1"' || { test_end; return 1; }
+    assert_contains "$(cat "$FD_GRUB_FILE")" 'GRUB_CMDLINE_LINUX="rhgb quiet"'
+    test_end
+}
+
+test_add_params_commented_only_variable() {
+    test_start "add_grub_params appends when the variable is only commented out"
+    setup_harden
+    write_grub '#GRUB_CMDLINE_LINUX_DEFAULT="x"'
+    add_grub_params DEFAULT "test" "nvme_core.default_ps_max_latency_us=0" >/dev/null
+    assert_eq 'nvme_core.default_ps_max_latency_us=0' "$(read_grub_cmdline DEFAULT)"
+    test_end
+}
+
+test_add_params_replaces_conflicting_in_both_vars() {
+    test_start "add_grub_params replaces a conflicting value in both variables"
+    setup_harden
+    write_grub 'GRUB_CMDLINE_LINUX="panic=0 quiet"' 'GRUB_CMDLINE_LINUX_DEFAULT="splash panic=5"'
+    add_grub_params LINUX "test" "panic=10" >/dev/null
+    grub_load
+    assert_eq "10|GRUB_CMDLINE_LINUX" "$(grub_effective_value panic)" || { test_end; return 1; }
+    assert_eq "1" "$(grep -o 'panic=' "$FD_GRUB_FILE" | wc -l | tr -d ' ')" "exactly one panic= remains"
+    assert_contains "$(cat "$FD_GRUB_FILE")" 'GRUB_CMDLINE_LINUX_DEFAULT="splash"'
+    test_end
+}
+
+test_add_params_idempotent() {
+    test_start "add_grub_params twice: no duplicate, no second backup"
+    setup_harden
+    write_grub 'GRUB_CMDLINE_LINUX_DEFAULT="quiet"'
+    add_grub_params DEFAULT "t" "amdgpu.gpu_recovery=1" >/dev/null
+    local before
+    before=$(cat "$FD_GRUB_FILE")
+    GRUB_UPDATED=false
+    add_grub_params DEFAULT "t" "amdgpu.gpu_recovery=1" >/dev/null
+    assert_eq "$before" "$(cat "$FD_GRUB_FILE")" || { test_end; return 1; }
+    assert_eq false "$GRUB_UPDATED" "no change reported"
+    test_end
+}
+
+test_add_params_special_characters_survive() {
+    test_start "values with / & and quotes are written byte-for-byte"
+    setup_harden
+    write_grub 'GRUB_CMDLINE_LINUX_DEFAULT="resume=/dev/nvme0n1p3 foo=a&b acpi_osi=\"Windows 2020\""'
+    add_grub_params DEFAULT "t" "panic=10" >/dev/null
+    assert_contains "$(cat "$FD_GRUB_FILE")" 'GRUB_CMDLINE_LINUX_DEFAULT="resume=/dev/nvme0n1p3 foo=a&b acpi_osi=\"Windows 2020\" panic=10"'
+    test_end
+}
+
+test_add_params_self_reference_line() {
+    test_start "a self-referencing last line is extended, not corrupted"
+    setup_harden
+    write_grub 'GRUB_CMDLINE_LINUX_DEFAULT="quiet"' 'GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT splash"'
+    add_grub_params DEFAULT "t" "amdgpu.gpu_recovery=1" >/dev/null
+    assert_eq "quiet splash amdgpu.gpu_recovery=1" "$(read_grub_cmdline DEFAULT)"
+    test_end
+}
+
+test_add_params_backup_and_atomic_write() {
+    test_start "a timestamped backup is made and no staging file is left"
+    setup_harden
+    write_grub 'GRUB_CMDLINE_LINUX_DEFAULT="quiet"'
+    local orig
+    orig=$(cat "$FD_GRUB_FILE")
+    add_grub_params DEFAULT "t" "amdgpu.gpu_recovery=1" >/dev/null
+    local b
+    b=$(ls "$H_DIR/etc"/grub.freeze-diag.2* 2>/dev/null | head -1)
+    assert_not_empty "$b" "backup exists" || { test_end; return 1; }
+    assert_eq "$orig" "$(cat "$b")" "backup holds the original" || { test_end; return 1; }
+    assert_empty "$(ls "$H_DIR/etc" | grep 'new\.' || true)" "no staging leftovers"
+    test_end
+}
+
+test_add_params_no_grub_file() {
+    test_start "without /etc/default/grub: warn, record manual params, no crash"
+    setup_harden
+    GRUB_MANUAL=()
+    local out
+    out=$(add_grub_params DEFAULT "t" "amdgpu.gpu_recovery=1" 2>&1 | strip_ansi)
+    assert_contains "$out" "not found" || { test_end; return 1; }
+    add_grub_params DEFAULT "t" "amdgpu.gpu_recovery=1" >/dev/null 2>&1
+    assert_eq "amdgpu.gpu_recovery=1" "${GRUB_MANUAL[0]}"
+    test_end
+}
+
+test_add_params_unsafe_token_refused() {
+    test_start "unsafe parameter text is refused"
+    setup_harden
+    write_grub 'GRUB_CMDLINE_LINUX_DEFAULT="quiet"'
+    local rc=0
+    add_grub_params DEFAULT "t" 'x="$(evil)"' >/dev/null 2>&1 || rc=$?
+    assert_eq 1 "$rc" || { test_end; return 1; }
+    assert_eq 'GRUB_CMDLINE_LINUX_DEFAULT="quiet"' "$(cat "$FD_GRUB_FILE")"
+    test_end
+}
+
+# ── apply_* wiring ───────────────────────────────────────────────
+
+test_amdgpu_recovery_applies() {
+    test_start "apply_amdgpu_recovery sets both params (even when var was missing)"
+    setup_harden
+    write_grub 'GRUB_CMDLINE_LINUX="rhgb quiet"'
+    apply_amdgpu_recovery >/dev/null
+    grub_load
+    assert_eq "10000|GRUB_CMDLINE_LINUX_DEFAULT" "$(grub_effective_value amdgpu.lockup_timeout)" || { test_end; return 1; }
+    assert_eq "1|GRUB_CMDLINE_LINUX_DEFAULT" "$(grub_effective_value amdgpu.gpu_recovery)"
+    test_end
+}
+
+test_cstates_replaces_different_value() {
+    test_start "apply_disable_deep_cstates replaces processor.max_cstate=9, keeps idle once"
+    setup_harden
+    write_grub 'GRUB_CMDLINE_LINUX_DEFAULT="processor.max_cstate=9 idle=nomwait"'
+    apply_disable_deep_cstates >/dev/null
+    grub_load
+    assert_eq "1|GRUB_CMDLINE_LINUX" "$(grub_effective_value processor.max_cstate)" || { test_end; return 1; }
+    assert_eq "1" "$(grep -o "idle=nomwait" "$FD_GRUB_FILE" | wc -l | tr -d " ")" "idle=nomwait not duplicated" || { test_end; return 1; }
+    assert_eq "nomwait|GRUB_CMDLINE_LINUX_DEFAULT" "$(grub_effective_value idle)"
+    test_end
+}
+
+test_cstates_skip_when_present_in_default() {
+    test_start "deep-cstates is a no-op when DEFAULT already has both exact params"
+    setup_harden
+    write_grub 'GRUB_CMDLINE_LINUX_DEFAULT="processor.max_cstate=1 idle=nomwait"'
+    GRUB_UPDATED=false
+    apply_disable_deep_cstates >/dev/null
+    assert_eq false "$GRUB_UPDATED"
+    assert_empty "$(ls "$H_DIR/etc" | grep freeze-diag || true)" "no backup for a no-op"
+    test_end
+}
+
+test_iommu_strict() {
+    test_start "apply_iommu_strict adds iommu.strict=1"
+    setup_harden
+    write_grub 'GRUB_CMDLINE_LINUX="quiet"'
+    apply_iommu_strict >/dev/null
+    assert_contains "$(read_grub_cmdline LINUX)" "iommu.strict=1"
+    test_end
+}
+
+# ── sysctl ───────────────────────────────────────────────────────
+
+test_panic_on_lockup_sets_runtime_and_reboot_delay() {
+    test_start "--panic-on-lockup sets runtime values incl. kernel.panic=10 and persists them"
+    setup_harden
+    write_grub 'GRUB_CMDLINE_LINUX=""'
+    apply_panic_on_lockup >/dev/null
+    local k
+    for k in softlockup_panic hardlockup_panic hung_task_panic panic_on_oops; do
+        assert_eq 1 "$(cat "$FD_PROC_SYS/kernel/$k")" "$k live" || { test_end; return 1; }
     done
-    if [ "$all_present" = true ]; then
-        return 0
-    fi
-    _add_grub_params_write "DEFAULT" "AMD GPU lockup detection + recovery" \
-        "amdgpu.lockup_timeout=10000" "amdgpu.gpu_recovery=1"
+    assert_eq 10 "$(cat "$FD_PROC_SYS/kernel/panic")" "kernel.panic live" || { test_end; return 1; }
+    local f
+    f=$(cat "$FD_SYSCTL_FILE")
+    assert_contains "$f" "kernel.panic=10" || { test_end; return 1; }
+    assert_contains "$f" "kernel.softlockup_panic=1" || { test_end; return 1; }
+    assert_contains "$(read_grub_cmdline LINUX)" "panic=10"
+    test_end
 }
 
-extracted_apply_nvme_power_save() {
-    if has_grub_param "DEFAULT" "nvme_core.default_ps_max_latency_us=0" || \
-       has_grub_param "LINUX" "nvme_core.default_ps_max_latency_us=0"; then
-        return 0
-    fi
-    _add_grub_params_write "DEFAULT" "NVMe power state latency fix" \
-        "nvme_core.default_ps_max_latency_us=0"
+test_missing_sysctl_key_skipped_not_fatal() {
+    test_start "a sysctl key missing on this kernel is skipped, the rest still applies"
+    setup_harden
+    write_grub 'GRUB_CMDLINE_LINUX=""'
+    rm -f "$FD_PROC_SYS/kernel/hung_task_panic"
+    local out
+    out=$(apply_panic_on_lockup 2>&1 | strip_ansi)
+    assert_contains "$out" "kernel.hung_task_panic is not available" || { test_end; return 1; }
+    assert_eq 1 "$(cat "$FD_PROC_SYS/kernel/panic_on_oops")" "later keys still applied" || { test_end; return 1; }
+    assert_not_contains "$(cat "$FD_SYSCTL_FILE")" "hung_task_panic" "unavailable key not persisted" || { test_end; return 1; }
+    assert_contains "$(read_grub_cmdline LINUX)" "panic=10" "GRUB step still reached"
+    test_end
 }
 
-extracted_apply_disable_deep_cstates() {
-    if has_grub_param "DEFAULT" "idle=nomwait" && has_grub_param "LINUX" "idle=nomwait"; then
-        if has_grub_key_with_value "DEFAULT" "processor.max_cstate" || \
-           has_grub_key_with_value "LINUX" "processor.max_cstate"; then
-            return 0
-        fi
-    fi
-    _add_grub_params_write "LINUX" "Ryzen deep C-state lockup fix" \
-        "processor.max_cstate=1" "idle=nomwait"
+test_failed_sysctl_write_not_persisted() {
+    test_start "a sysctl write that does not take effect is not persisted"
+    setup_harden
+    mock_root() { return 0; }    # claims success but changes nothing
+    SYSCTL_ENTRIES=()
+    set_sysctl_key kernel.panic 10 "x" >/dev/null 2>&1
+    assert_eq 0 "${#SYSCTL_ENTRIES[@]}"
+    test_end
 }
 
-extracted_set_sysctl_key() {
-    local key="$1" expected="$2" desc="$3"
-    local current
-    current=$(cat "$TEST_DIR/sysctl/$key" 2>/dev/null || echo "")
-    if [ "$current" != "$expected" ]; then
-        mkdir -p "$TEST_DIR/sysctl"
-        echo "$expected" > "$TEST_DIR/sysctl/$key"
-    fi
-    SYSCTL_ENTRIES="${SYSCTL_ENTRIES}${key}=${expected}\n"
+test_sysctl_file_rewritten_not_appended() {
+    test_start "persist file is rewritten whole (no growth across toggles)"
+    setup_harden
+    write_grub 'GRUB_CMDLINE_LINUX=""'
+    apply_panic_on_lockup >/dev/null
+    apply_relax_panic >/dev/null
+    apply_panic_on_lockup >/dev/null
+    apply_relax_panic >/dev/null
+    local n
+    n=$(grep -c '^kernel\.softlockup_panic' "$FD_SYSCTL_FILE")
+    assert_eq 1 "$n" "single entry per key" || { test_end; return 1; }
+    assert_contains "$(cat "$FD_SYSCTL_FILE")" "kernel.softlockup_panic=0"
+    test_end
 }
 
-extracted_apply_panic_on_lockup() {
-    SYSCTL_ENTRIES=""
-    extracted_set_sysctl_key "kernel.softlockup_panic" "1" "Panic on soft lockup"
-    extracted_set_sysctl_key "kernel.hardlockup_panic" "1" "Panic on hard lockup (NMI watchdog)"
-    extracted_set_sysctl_key "kernel.hung_task_panic" "1"  "Panic on hung task (D-state stuck)"
-    extracted_set_sysctl_key "kernel.panic_on_oops"  "1"  "Panic on kernel oops"
-    install_sysctl_file
-    _add_grub_params_write "LINUX" "panic=10 (reboot after kernel panic)" "panic=10"
-}
-
-# ── Mock sysctl reader for show_status / dry_run ───────────────
-
-mock_read_sysctl_val() {
-    local key="$1"
-    cat "$TEST_DIR/sysctl/$key" 2>/dev/null || echo ""
-}
-
-# ── Extracted show_status (no /proc or real sysctl calls) ──────
-
-extracted_show_status() {
-    local BOLD="" GREEN="" YELLOW="" RED="" CYAN="" NC=""
-
-    echo "Boot parameters (GRUB):"
-    local line
-    line=$(read_grub_cmdline "DEFAULT")
-    echo "  GRUB_CMDLINE_LINUX_DEFAULT: ${line:-(empty)}"
-    line=$(read_grub_cmdline "LINUX")
-    echo "  GRUB_CMDLINE_LINUX: ${line:-(empty)}"
-
-    local -a grub_params=(
-        "amdgpu.lockup_timeout"
-        "amdgpu.gpu_recovery"
-        "nvme_core.default_ps_max_latency_us"
-        "panic"
-        "processor.max_cstate"
-        "idle"
-    )
-
-    for grp in "${grub_params[@]}"; do
-        local found_which="" found_val=""
-        for which in DEFAULT LINUX; do
-            if has_grub_key_with_value "$which" "$grp"; then
-                found_which="$which"
-                found_val=$(grub_key_value "$which" "$grp")
-                break
-            fi
-        done
-        if [ -n "$found_val" ]; then
-            echo "  [OK] ${grp} -> ${grp}=${found_val}"
-        else
-            echo "  [WARN] ${grp} -> not set"
-        fi
+test_relax_panic_reverses_runtime_and_file() {
+    test_start "--relax-panic reverses live values and the persisted file"
+    setup_harden
+    write_grub 'GRUB_CMDLINE_LINUX=""'
+    apply_panic_on_lockup >/dev/null
+    apply_relax_panic >/dev/null
+    local k
+    for k in softlockup_panic hardlockup_panic hung_task_panic panic_on_oops; do
+        assert_eq 0 "$(cat "$FD_PROC_SYS/kernel/$k")" "$k live" || { test_end; return 1; }
     done
-
-    echo ""
-    echo "Runtime sysctl settings:"
-    local -a sysctl_keys=(
-        "kernel.softlockup_panic"
-        "kernel.hardlockup_panic"
-        "kernel.hung_task_panic"
-        "kernel.panic_on_oops"
-    )
-    for key in "${sysctl_keys[@]}"; do
-        local val
-        val=$(mock_read_sysctl_val "$key")
-        if [ "$val" = "1" ]; then
-            echo "  [OK] ${key} = ${val}"
-        elif [ -n "$val" ]; then
-            echo "  [WARN] ${key} = ${val}  (should be 1)"
-        else
-            echo "  [WARN] ${key} = (unreadable)"
-        fi
-    done
-}
-
-# ── Extracted dry_run (no real sysctl calls) ───────────────────
-
-extracted_dry_run() {
-    local BOLD="" GREEN="" YELLOW="" RED="" CYAN="" NC=""
-    local has_changes=false
-
-    echo "1. amdgpu recovery"
-    for p in "amdgpu.lockup_timeout=10000" "amdgpu.gpu_recovery=1"; do
-        if has_grub_param "DEFAULT" "$p" || has_grub_param "LINUX" "$p"; then
-            echo "  [OK] ${p} already set"
-        else
-            echo "  [WARN] ${p} would be added"
-            has_changes=true
-        fi
-    done
-    echo ""
-
-    echo "2. Ryzen deep C-state fix"
-    if has_grub_key_with_value "DEFAULT" "processor.max_cstate" || \
-       has_grub_key_with_value "LINUX" "processor.max_cstate"; then
-        echo "  [OK] processor.max_cstate already set"
-    else
-        echo "  [WARN] processor.max_cstate=1 would be added"
-        has_changes=true
-    fi
-    if has_grub_param "DEFAULT" "idle=nomwait" || has_grub_param "LINUX" "idle=nomwait"; then
-        echo "  [OK] idle=nomwait already set"
-    else
-        echo "  [WARN] idle=nomwait would be added"
-        has_changes=true
-    fi
-    echo ""
-
-    echo "3. NVMe power save fix"
-    if has_grub_param "DEFAULT" "nvme_core.default_ps_max_latency_us=0" || \
-       has_grub_param "LINUX" "nvme_core.default_ps_max_latency_us=0"; then
-        echo "  [OK] nvme_core.default_ps_max_latency_us=0 already set"
-    else
-        echo "  [WARN] nvme_core.default_ps_max_latency_us=0 would be added"
-        has_changes=true
-    fi
-    echo ""
-
-    echo "4. panic behavior"
-    for key in "kernel.softlockup_panic=1" "kernel.hardlockup_panic=1" \
-               "kernel.hung_task_panic=1" "kernel.panic_on_oops=1"; do
-        local k="${key%=*}"
-        local v="${key#*=}"
-        local cur
-        cur=$(mock_read_sysctl_val "$k")
-        if [ "$cur" = "$v" ]; then
-            echo "  [OK] ${k} = ${v} (already set)"
-        else
-            echo "  [WARN] ${k} = ${cur:-unreadable} -> would set to ${v}"
-            has_changes=true
-        fi
-    done
-
-    if has_grub_param "LINUX" "panic=10"; then
-        echo "  [OK] panic=10 already in GRUB_CMDLINE_LINUX"
-    else
-        echo "  [WARN] panic=10 would be added to GRUB_CMDLINE_LINUX"
-        has_changes=true
-    fi
-    echo ""
-
-    if [ "$has_changes" = true ]; then
-        echo "  Changes needed."
-    else
-        echo "  System already fully hardened. No changes needed."
-    fi
-}
-
-# ── test: apply_amdgpu_recovery ─────────────────────────────────
-
-test_apply_amdgpu_recovery_adds_params() {
-    test_start "apply_amdgpu_recovery adds params when missing"
-
-    local mock_grub="$TEST_DIR/etc/default/grub"
-    mkdir -p "$(dirname "$mock_grub")"
-    echo 'GRUB_CMDLINE_LINUX_DEFAULT="quiet splash"' > "$mock_grub"
-    GRUB_FILE="$mock_grub"
-
-    extracted_apply_amdgpu_recovery
-
-    local content; content=$(cat "$mock_grub")
-    assert_contains "$content" "amdgpu.lockup_timeout=10000" "should add lockup_timeout" || { test_end; return 1; }
-    assert_contains "$content" "amdgpu.gpu_recovery=1" "should add gpu_recovery" || { test_end; return 1; }
-    assert_contains "$content" "quiet splash" "should preserve existing params"
-
+    assert_not_contains "$(cat "$FD_SYSCTL_FILE")" "softlockup_panic=1" || { test_end; return 1; }
+    assert_contains "$(cat "$FD_SYSCTL_FILE")" "kernel.panic_on_oops=0"
     test_end
 }
 
-test_apply_amdgpu_recovery_skips_when_present() {
-    test_start "apply_amdgpu_recovery skips when params already in GRUB"
-
-    local mock_grub="$TEST_DIR/etc/default/grub"
-    mkdir -p "$(dirname "$mock_grub")"
-    echo 'GRUB_CMDLINE_LINUX_DEFAULT="quiet splash amdgpu.lockup_timeout=10000 amdgpu.gpu_recovery=1"' > "$mock_grub"
-    GRUB_FILE="$mock_grub"
-    local original_content
-    original_content=$(cat "$mock_grub")
-
-    extracted_apply_amdgpu_recovery
-    local rc=$?
-    assert_eq 0 $rc "should return 0" || { test_end; return 1; }
-
-    local new_content; new_content=$(cat "$mock_grub")
-    assert_eq "$original_content" "$new_content" "file should not change"
-
+test_relax_handles_spaced_user_edited_file() {
+    test_start "--relax-panic also fixes a user-edited 'key = value' file"
+    setup_harden
+    printf 'kernel.softlockup_panic = 1\nkernel.panic_on_oops = 1\n' > "$FD_SYSCTL_FILE"
+    echo 1 > "$FD_PROC_SYS/kernel/softlockup_panic"
+    apply_relax_panic >/dev/null
+    local c
+    c=$(cat "$FD_SYSCTL_FILE")
+    assert_contains "$c" "kernel.softlockup_panic=0" || { test_end; return 1; }
+    assert_not_contains "$c" "= 1"
     test_end
 }
 
-# ── test: apply_nvme_power_save ─────────────────────────────────
-
-test_apply_nvme_power_save_adds() {
-    test_start "apply_nvme_power_save adds nvme_core param"
-
-    local mock_grub="$TEST_DIR/etc/default/grub"
-    mkdir -p "$(dirname "$mock_grub")"
-    echo 'GRUB_CMDLINE_LINUX_DEFAULT="quiet splash"' > "$mock_grub"
-    GRUB_FILE="$mock_grub"
-
-    extracted_apply_nvme_power_save
-
-    local content; content=$(cat "$mock_grub")
-    assert_contains "$content" "nvme_core.default_ps_max_latency_us=0" "should add NVMe param"
-
+test_legacy_sysctl_file_migrated() {
+    test_start "entries of the legacy 99-freeze.conf are migrated and the file removed"
+    setup_harden
+    printf 'kernel.panic_on_oops=1\n' > "$FD_SYSCTL_FILE_LEGACY"
+    SYSCTL_ENTRIES=("kernel.softlockup_panic=1")
+    install_sysctl_file >/dev/null
+    assert_contains "$(cat "$FD_SYSCTL_FILE")" "kernel.panic_on_oops=1" || { test_end; return 1; }
+    assert_contains "$(cat "$FD_SYSCTL_FILE")" "kernel.softlockup_panic=1" || { test_end; return 1; }
+    [ ! -e "$FD_SYSCTL_FILE_LEGACY" ]
     test_end
 }
 
-test_apply_nvme_power_save_skips() {
-    test_start "apply_nvme_power_save skips when already present"
-
-    local mock_grub="$TEST_DIR/etc/default/grub"
-    mkdir -p "$(dirname "$mock_grub")"
-    echo 'GRUB_CMDLINE_LINUX_DEFAULT="quiet splash nvme_core.default_ps_max_latency_us=0"' > "$mock_grub"
-    GRUB_FILE="$mock_grub"
-    local original_content
-    original_content=$(cat "$mock_grub")
-
-    extracted_apply_nvme_power_save
-    local rc=$?
-    assert_eq 0 $rc "should return 0" || { test_end; return 1; }
-
-    local new_content; new_content=$(cat "$mock_grub")
-    assert_eq "$original_content" "$new_content" "file should not change"
-
+test_sysctl_conf_conflict_warned() {
+    test_start "a conflicting /etc/sysctl.conf entry is reported"
+    setup_harden
+    echo "kernel.panic_on_oops = 0" > "$FD_SYSCTL_CONF"
+    SYSCTL_ENTRIES=("kernel.panic_on_oops=1")
+    local out
+    out=$(install_sysctl_file 2>&1 | strip_ansi)
+    assert_contains "$out" "overrides"
     test_end
 }
 
-# ── test: apply_disable_deep_cstates ────────────────────────────
+# ── CPU boost ────────────────────────────────────────────────────
 
-test_apply_disable_deep_cstates_adds() {
-    test_start "apply_disable_deep_cstates adds processor.max_cstate and idle=nomwait"
-
-    local mock_grub="$TEST_DIR/etc/default/grub"
-    mkdir -p "$(dirname "$mock_grub")"
-    echo 'GRUB_CMDLINE_LINUX="quiet splash"' > "$mock_grub"
-    echo 'GRUB_CMDLINE_LINUX_DEFAULT="quiet splash"' > "$mock_grub"
-    GRUB_FILE="$mock_grub"
-
-    extracted_apply_disable_deep_cstates
-
-    local content; content=$(cat "$mock_grub")
-    assert_contains "$content" "processor.max_cstate=1" "should add max_cstate" || { test_end; return 1; }
-    assert_contains "$content" "idle=nomwait" "should add idle=nomwait"
-
+test_boost_disable_enable_restores_prior_one() {
+    test_start "disable then enable cpu boost restores boost=1"
+    setup_harden
+    echo 1 > "$FD_BOOST_PATH"
+    apply_disable_cpu_boost >/dev/null
+    assert_eq 0 "$(cat "$FD_BOOST_PATH")" || { test_end; return 1; }
+    [ -f "$FD_BOOST_UNIT" ] || { echo "unit missing" >&2; test_end; return 1; }
+    assert_contains "$(cat "$FD_BOOST_UNIT")" "echo 0 > $FD_BOOST_PATH" || { test_end; return 1; }
+    apply_enable_cpu_boost >/dev/null
+    assert_eq 1 "$(cat "$FD_BOOST_PATH")" || { test_end; return 1; }
+    [ ! -e "$FD_BOOST_UNIT" ] && [ ! -e "$FD_BOOST_STATE" ]
     test_end
 }
 
-test_apply_disable_deep_cstates_skips() {
-    test_start "apply_disable_deep_cstates skips when both params present"
-
-    local mock_grub="$TEST_DIR/etc/default/grub"
-    mkdir -p "$(dirname "$mock_grub")"
-    cat > "$mock_grub" <<'EOF'
-GRUB_CMDLINE_LINUX_DEFAULT="quiet splash idle=nomwait"
-GRUB_CMDLINE_LINUX="quiet splash processor.max_cstate=1 idle=nomwait"
-EOF
-    GRUB_FILE="$mock_grub"
-    local original_content
-    original_content=$(cat "$mock_grub")
-
-    extracted_apply_disable_deep_cstates
-    local rc=$?
-    assert_eq 0 $rc "should return 0" || { test_end; return 1; }
-
-    local new_content; new_content=$(cat "$mock_grub")
-    assert_eq "$original_content" "$new_content" "file should not change"
-
+test_boost_enable_restores_prior_zero() {
+    test_start "enable-cpu-boost leaves boost off when it was off before (true inverse)"
+    setup_harden
+    echo 0 > "$FD_BOOST_PATH"
+    apply_disable_cpu_boost >/dev/null
+    apply_disable_cpu_boost >/dev/null     # second run must not overwrite the record
+    apply_enable_cpu_boost >/dev/null
+    assert_eq 0 "$(cat "$FD_BOOST_PATH")"
     test_end
 }
 
-# ── test: set_sysctl_key ────────────────────────────────────────
-
-test_set_sysctl_key_sets_value() {
-    test_start "set_sysctl_key writes new value to mock sysctl file"
-
-    SYSCTL_ENTRIES=""
-    extracted_set_sysctl_key "kernel.softlockup_panic" "1" "Panic on soft lockup"
-
-    local val; val=$(cat "$TEST_DIR/sysctl/kernel.softlockup_panic" 2>/dev/null)
-    assert_eq "1" "$val" "should write value to mock sysctl file" || { test_end; return 1; }
-
-    assert_contains "$SYSCTL_ENTRIES" "kernel.softlockup_panic=1" "should append to SYSCTL_ENTRIES"
-
+test_boost_missing_path() {
+    test_start "disable-cpu-boost without the sysfs knob returns an error"
+    setup_harden
+    rm -f "$FD_BOOST_PATH"
+    local rc=0
+    apply_disable_cpu_boost >/dev/null 2>&1 || rc=$?
+    assert_eq 1 "$rc"
     test_end
 }
 
-test_set_sysctl_key_skips_when_equal() {
-    test_start "set_sysctl_key skips write when current value matches expected"
+# ── status / dry-run ─────────────────────────────────────────────
 
-    mkdir -p "$TEST_DIR/sysctl"
-    echo "1" > "$TEST_DIR/sysctl/kernel.hardlockup_panic"
-    local mtime_before; mtime_before=$(stat -c %Y "$TEST_DIR/sysctl/kernel.hardlockup_panic" 2>/dev/null)
-    sleep 0.1
-
-    SYSCTL_ENTRIES=""
-    extracted_set_sysctl_key "kernel.hardlockup_panic" "1" "Panic on hard lockup"
-
-    local mtime_after; mtime_after=$(stat -c %Y "$TEST_DIR/sysctl/kernel.hardlockup_panic" 2>/dev/null)
-    assert_eq "$mtime_before" "$mtime_after" "file should not be re-written" || { test_end; return 1; }
-
-    assert_contains "$SYSCTL_ENTRIES" "kernel.hardlockup_panic=1" "should still append to SYSCTL_ENTRIES"
-
+test_status_reports_last_occurrence() {
+    test_start "--status reports the last occurrence (value the kernel honours)"
+    setup_harden
+    write_grub 'GRUB_CMDLINE_LINUX="amdgpu.gpu_recovery=0"' 'GRUB_CMDLINE_LINUX_DEFAULT="amdgpu.gpu_recovery=1"'
+    local out
+    out=$(show_status 2>&1 | strip_ansi)
+    assert_contains "$out" "amdgpu.gpu_recovery=1 (GRUB_CMDLINE_LINUX_DEFAULT"
     test_end
 }
 
-# ── test: apply_panic_on_lockup ─────────────────────────────────
-
-test_apply_panic_on_lockup_calls_sysctl() {
-    test_start "apply_panic_on_lockup sets sysctl keys and adds panic=10 to GRUB"
-
-    local mock_grub="$TEST_DIR/etc/default/grub"
-    mkdir -p "$(dirname "$mock_grub")"
-    echo 'GRUB_CMDLINE_LINUX="quiet splash"' > "$mock_grub"
-    GRUB_FILE="$mock_grub"
-    SYSCTL_FILE="$TEST_DIR/etc/sysctl.d/99-freeze.conf"
-    mkdir -p "$(dirname "$SYSCTL_FILE")"
-
-    extracted_apply_panic_on_lockup
-
-    local key
-    for key in kernel.softlockup_panic kernel.hardlockup_panic kernel.hung_task_panic kernel.panic_on_oops; do
-        local val; val=$(cat "$TEST_DIR/sysctl/$key" 2>/dev/null)
-        assert_eq "1" "$val" "$key should be 1" || { test_end; return 1; }
-    done
-
-    local grub_content; grub_content=$(cat "$mock_grub")
-    assert_contains "$grub_content" "panic=10" "should add panic=10 to GRUB" || { test_end; return 1; }
-
-    assert_file_exists "$SYSCTL_FILE" "sysctl file should be written" || { test_end; return 1; }
-    local sysctl_content; sysctl_content=$(cat "$SYSCTL_FILE")
-    assert_contains "$sysctl_content" "kernel.softlockup_panic=1" "sysctl file should contain entries"
-
+test_status_flags_inactive_tokens_individually() {
+    test_start "--status flags GRUB params missing from /proc/cmdline per token"
+    setup_harden
+    write_grub 'GRUB_CMDLINE_LINUX_DEFAULT="amdgpu.gpu_recovery=1 iommu.strict=1"'
+    echo "quiet amdgpu.gpu_recovery=1" > "$FD_PROC_CMDLINE"
+    local out
+    out=$(show_status 2>&1 | strip_ansi)
+    assert_contains "$out" "NOT active this boot" || { test_end; return 1; }
+    assert_not_contains "$out" "NOT active this boot: amdgpu.gpu_recovery=1"
     test_end
 }
 
-# ── test: show_status ───────────────────────────────────────────
-
-test_show_status_displays_grub_params() {
-    test_start "show_status displays GRUB params when present"
-
-    local mock_grub="$TEST_DIR/etc/default/grub"
-    mkdir -p "$(dirname "$mock_grub")"
-    cat > "$mock_grub" <<'EOF'
-GRUB_CMDLINE_LINUX_DEFAULT="quiet splash amdgpu.lockup_timeout=10000 amdgpu.gpu_recovery=1"
-GRUB_CMDLINE_LINUX="panic=10 processor.max_cstate=1"
-EOF
-    GRUB_FILE="$mock_grub"
-
-    local output
-    output=$(extracted_show_status)
-
-    assert_contains "$output" "amdgpu.lockup_timeout" "should display lockup_timeout" || { test_end; return 1; }
-    assert_contains "$output" "amdgpu.gpu_recovery" "should display gpu_recovery" || { test_end; return 1; }
-    assert_contains "$output" "panic=10" "should display panic=10" || { test_end; return 1; }
-    assert_contains "$output" "processor.max_cstate=1" "should display max_cstate" || { test_end; return 1; }
-    assert_contains "$output" "quiet splash" "should display base params"
-
+test_dry_run_changes_nothing() {
+    test_start "--dry-run makes no change and reports replacements"
+    setup_harden
+    write_grub 'GRUB_CMDLINE_LINUX="processor.max_cstate=9"'
+    local before out
+    before=$(cat "$FD_GRUB_FILE")
+    out=$(dry_run 2>&1 | strip_ansi)
+    assert_eq "$before" "$(cat "$FD_GRUB_FILE")" || { test_end; return 1; }
+    assert_contains "$out" "processor.max_cstate=9 would be replaced by processor.max_cstate=1" || { test_end; return 1; }
+    assert_empty "$(cat "$H_DIR/root_calls" 2>/dev/null)" "no privileged calls"
     test_end
 }
 
-test_show_status_displays_sysctl() {
-    test_start "show_status displays sysctl values from mock files"
+# ── end to end through the CLI (sandboxed) ───────────────────────
 
-    local mock_grub="$TEST_DIR/etc/default/grub"
-    mkdir -p "$(dirname "$mock_grub")"
-    echo 'GRUB_CMDLINE_LINUX_DEFAULT="quiet splash"' > "$mock_grub"
-    GRUB_FILE="$mock_grub"
-
-    mkdir -p "$TEST_DIR/sysctl"
-    echo "1" > "$TEST_DIR/sysctl/kernel.softlockup_panic"
-    echo "1" > "$TEST_DIR/sysctl/kernel.hardlockup_panic"
-    echo "1" > "$TEST_DIR/sysctl/kernel.hung_task_panic"
-    echo "1" > "$TEST_DIR/sysctl/kernel.panic_on_oops"
-
-    local output
-    output=$(extracted_show_status)
-
-    assert_contains "$output" "kernel.softlockup_panic = 1" "should display softlockup_panic" || { test_end; return 1; }
-    assert_contains "$output" "kernel.hardlockup_panic = 1" "should display hardlockup_panic" || { test_end; return 1; }
-    assert_contains "$output" "kernel.hung_task_panic = 1" "should display hung_task_panic" || { test_end; return 1; }
-    assert_contains "$output" "kernel.panic_on_oops = 1" "should display panic_on_oops"
-
+test_cli_fix_all_end_to_end() {
+    test_start "bash diag-harden.sh --fix-all end to end, twice (idempotent)"
+    setup_harden
+    write_grub "GRUB_CMDLINE_LINUX_DEFAULT='quiet resume=/dev/x a&b panic=0'" 'GRUB_CMDLINE_LINUX="processor.max_cstate=9"'
+    # The child re-sources everything from env; FD_SUDO must be a real command
+    cat > "$H_DIR/fake_sudo" <<'FAKE'
+#!/bin/bash
+if [ "$1" = "sysctl" ] && [ "$2" = "-w" ]; then
+    kv="$3"; key="${kv%%=*}"; val="${kv#*=}"
+    [ -e "$FD_PROC_SYS/${key//.//}" ] || exit 255
+    echo "$val" > "$FD_PROC_SYS/${key//.//}"; exit 0
+fi
+exec "$@"
+FAKE
+    chmod +x "$H_DIR/fake_sudo"
+    export FD_SUDO="$H_DIR/fake_sudo" FD_SYSTEMCTL=true
+    bash "$HARDEN_SCRIPT" --fix-all < /dev/null >/dev/null 2>&1 || { echo "first run failed" >&2; test_end; return 1; }
+    local first
+    first=$(cat "$FD_GRUB_FILE")
+    bash "$HARDEN_SCRIPT" --fix-all < /dev/null >/dev/null 2>&1 || { echo "second run failed" >&2; test_end; return 1; }
+    assert_eq "$first" "$(cat "$FD_GRUB_FILE")" "second run changes nothing" || { test_end; return 1; }
+    assert_contains "$first" "a&b" || { test_end; return 1; }
+    assert_contains "$first" "amdgpu.gpu_recovery=1" || { test_end; return 1; }
+    assert_contains "$first" "panic=10" || { test_end; return 1; }
+    assert_not_contains "$first" "panic=0" || { test_end; return 1; }
+    assert_eq 10 "$(cat "$FD_PROC_SYS/kernel/panic")"
     test_end
 }
-
-test_show_status_warns_unset_sysctl() {
-    test_start "show_status warns when sysctl values unreadable"
-
-    local mock_grub="$TEST_DIR/etc/default/grub"
-    mkdir -p "$(dirname "$mock_grub")"
-    echo 'GRUB_CMDLINE_LINUX_DEFAULT="quiet splash"' > "$mock_grub"
-    GRUB_FILE="$mock_grub"
-
-    # No sysctl mock files created — all will be unreadable
-    local output
-    output=$(extracted_show_status)
-
-    assert_contains "$output" "unreadable" "should warn about unreadable sysctl"
-
-    test_end
-}
-
-# ── test: dry_run ────────────────────────────────────────────────
-
-test_dry_run_shows_changes_needed() {
-    test_start "dry_run shows changes needed when params missing"
-
-    local mock_grub="$TEST_DIR/etc/default/grub"
-    mkdir -p "$(dirname "$mock_grub")"
-    echo 'GRUB_CMDLINE_LINUX_DEFAULT="quiet splash"' > "$mock_grub"
-    echo 'GRUB_CMDLINE_LINUX=""' >> "$mock_grub"
-    GRUB_FILE="$mock_grub"
-
-    local output
-    output=$(extracted_dry_run)
-
-    assert_contains "$output" "would be added" "should show params to be added" || { test_end; return 1; }
-    assert_contains "$output" "Changes needed" "should indicate changes needed" || { test_end; return 1; }
-    assert_contains "$output" "amdgpu.lockup_timeout=10000" "should flag amdgpu" || { test_end; return 1; }
-    assert_contains "$output" "nvme_core.default_ps_max_latency_us=0" "should flag NVMe" || { test_end; return 1; }
-    assert_not_contains "$output" "No changes needed" "should not say no changes"
-
-    test_end
-}
-
-test_dry_run_shows_no_changes() {
-    test_start "dry_run shows no changes when all params set"
-
-    local mock_grub="$TEST_DIR/etc/default/grub"
-    mkdir -p "$(dirname "$mock_grub")"
-    cat > "$mock_grub" <<'EOF'
-GRUB_CMDLINE_LINUX_DEFAULT="quiet splash amdgpu.lockup_timeout=10000 amdgpu.gpu_recovery=1 nvme_core.default_ps_max_latency_us=0 idle=nomwait"
-GRUB_CMDLINE_LINUX="processor.max_cstate=1 panic=10"
-EOF
-    GRUB_FILE="$mock_grub"
-
-    mkdir -p "$TEST_DIR/sysctl"
-    echo "1" > "$TEST_DIR/sysctl/kernel.softlockup_panic"
-    echo "1" > "$TEST_DIR/sysctl/kernel.hardlockup_panic"
-    echo "1" > "$TEST_DIR/sysctl/kernel.hung_task_panic"
-    echo "1" > "$TEST_DIR/sysctl/kernel.panic_on_oops"
-
-    local output
-    output=$(extracted_dry_run)
-
-    assert_contains "$output" "No changes needed" "should indicate no changes" || { test_end; return 1; }
-    assert_not_contains "$output" "would be added" "should not show additions"
-
-    test_end
-}
-
-# ── run ──────────────────────────────────────────────────────────
 
 run_tests "$0"

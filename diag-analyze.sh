@@ -143,6 +143,12 @@ recent_stream_files() {
 #   Jun 12 10:00:00.123456 host kernel: ...   (short-precise; year from hint)
 line_epoch() {
     local line="$1" hint="$2" tok e year mon day tm
+    # Receive time appended by the collector beats the kernel's own stamp
+    # (which drifts after suspend)
+    if [[ "$line" =~ @rcv=([0-9]+)(\.[0-9]+)?$ ]]; then
+        echo "${BASH_REMATCH[1]}"
+        return 0
+    fi
     line="${line#D: }"; line="${line#J: }"
     tok="${line%% *}"
     if [[ "$tok" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T ]]; then
@@ -170,7 +176,7 @@ filter_lines_by_window() {
     while IFS= read -r line; do
         e=$(line_epoch "$line" "$freeze_ts")
         if [ -z "$e" ] || { [ "$e" -ge $((freeze_ts - window)) ] && [ "$e" -le $((freeze_ts + EVIDENCE_SLACK)) ]; }; then
-            printf '%s\n' "$line"
+            printf '%s\n' "${line% @rcv=*}"
         fi
     done
 }
