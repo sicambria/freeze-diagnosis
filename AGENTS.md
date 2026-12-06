@@ -92,6 +92,12 @@ bash tests/check-sensitive.sh              # All tracked files
 bash tests/check-sensitive.sh path/to/file # Specific files
 ```
 
+## Git Workflow
+
+- Work lands on `main`. A short-lived branch or worktree is fine while working, but once its tests pass, fast-forward or merge it into `main` in the same task.
+- Do not leave branches or worktrees behind. After merging, delete the branch and remove its worktree (`git worktree remove`, `git branch -d`). Before removing one, check it has no uncommitted changes and that its commits are on `main` (`git cherry main <branch>`; commits with rewritten hashes count as merged when the same subjects are on `main`).
+- Push only when asked.
+
 ## Critical Rules
 
 - **NEVER** commit `logs/`, `reports/`, or `archive/` directories (in `.gitignore`)
