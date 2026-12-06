@@ -25,6 +25,9 @@ done
 
 cd "$PROJECT_DIR"
 
+TMPFILES=()
+trap 'rm -f "${TMPFILES[@]}" 2>/dev/null || true' EXIT
+
 PASS_ALL=0
 FAIL_ALL=0
 SKIP_ALL=0
@@ -36,43 +39,51 @@ run_suite() {
     echo "║  $label"
     echo "╚══════════════════════════════════════════════════╝"
 
-    # Run test in sub-shell with timeout guard. Stream output directly
-    # (don't capture to variable, which can hang on open FDs).
-    local tmpout
+    # Run the suite with a timeout guard, capturing output to a temp file
+    # (capturing into a variable can hang on open FDs).
+    local tmpout rc=0
     tmpout=$(mktemp)
-    # Run with timeout and redirect to temp file
+    TMPFILES+=("$tmpout")
     timeout 120 bash "$script" > "$tmpout" 2>&1 || rc=$?
-    rc=${rc:-0}
     cat "$tmpout"
 
-    # Parse results from the full output
-    local pass fail skip total
-    pass=$(grep -oP '(?<=Pass:  )\d+' "$tmpout" | tail -1)
-    fail=$(grep -oP '(?<=Fail:  )\d+' "$tmpout" | tail -1)
-    skip=$(grep -oP '(?<=Skip:  )\d+' "$tmpout" | tail -1)
-    total=$(grep -oP '(?<=Total: )\d+' "$tmpout" | tail -1)
+    # Parse the machine-readable line printed by run_tests (no ANSI codes)
+    local result pass=0 fail=0 skip=0
+    result=$(grep -E '^RESULT pass=[0-9]+ fail=[0-9]+ skip=[0-9]+' "$tmpout" | tail -1 || true)
+    if [ -n "$result" ]; then
+        [[ "$result" =~ pass=([0-9]+) ]] && pass="${BASH_REMATCH[1]}"
+        [[ "$result" =~ fail=([0-9]+) ]] && fail="${BASH_REMATCH[1]}"
+        [[ "$result" =~ skip=([0-9]+) ]] && skip="${BASH_REMATCH[1]}"
+    else
+        # Suite died before reporting: count it as a failure
+        fail=1
+    fi
 
-    [ -n "$pass" ] && PASS_ALL=$((PASS_ALL + pass))
-    [ -n "$fail" ] && FAIL_ALL=$((FAIL_ALL + fail))
-    [ -n "$skip" ] && SKIP_ALL=$((SKIP_ALL + skip))
+    PASS_ALL=$((PASS_ALL + pass))
+    FAIL_ALL=$((FAIL_ALL + fail))
+    SKIP_ALL=$((SKIP_ALL + skip))
 
     rm -f "$tmpout" 2>/dev/null || true
 
     if [ "$rc" -ne 0 ]; then
         echo "  [FAIL] $script timed out or exited with code $rc" >&2
+        # Non-zero exit with no failed test counted (crash, timeout): still a failure
+        if [ -n "$result" ] && [ "$fail" -eq 0 ]; then
+            FAIL_ALL=$((FAIL_ALL + 1))
+        fi
     fi
 }
 
-UNIT_TESTS=(
-    "test_lib_common.sh"
-    "test_collectors.sh"
-    "test_diag_analyze.sh"
-    "test_diag_start.sh"
-    "test_diag_stop.sh"
-    "test_diag_harden.sh"
-    "test_diag_report.sh"
-    "test_fd_pstore_dump.sh"
-)
+# Discover suites by glob so none is forgotten. test_integration.sh runs only
+# in integration/all mode; test_runner.sh is the harness, not a suite.
+UNIT_TESTS=()
+for f in "$SCRIPT_DIR"/test_*.sh; do
+    name="$(basename "$f")"
+    case "$name" in
+        test_runner.sh|test_integration.sh) continue ;;
+    esac
+    UNIT_TESTS+=("$name")
+done
 
 INTEGRATION_TESTS=(
     "test_integration.sh"
@@ -105,4 +116,5 @@ echo "║  Total: $((PASS_ALL + FAIL_ALL + SKIP_ALL))"
 echo "╚══════════════════════════════════════════════════╝"
 echo ""
 
-exit $FAIL_ALL
+[ "$FAIL_ALL" -eq 0 ] || exit 1
+exit 0

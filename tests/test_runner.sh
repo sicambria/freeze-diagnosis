@@ -10,6 +10,11 @@ PASS=0
 FAIL=0
 SKIP=0
 CURRENT_TEST=""
+# Set by any failing assertion so a failure is never lost, even when the test
+# forgets `|| return 1`. Reset by test_start/test_end.
+_ASSERT_FAILED=0
+_RESULT_REPORTED=0
+_TR_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # Colors
 RED='\033[0;31m'
@@ -23,11 +28,18 @@ NC='\033[0m'
 
 test_start() {
     CURRENT_TEST="$1"
+    _ASSERT_FAILED=0
+    _RESULT_REPORTED=0
     printf "  ${CYAN}▶${NC} ${BOLD}%-60s${NC} " "$CURRENT_TEST"
 }
 
+# Reports the result of the current test and returns it: 0 pass, 77 skip,
+# non-zero fail. A recorded assertion failure turns a pass or skip into a fail.
 test_end() {
     local rc=$?
+    if [ "${_ASSERT_FAILED:-0}" -ne 0 ] && { [ "$rc" -eq 0 ] || [ "$rc" -eq 77 ]; }; then
+        rc=1
+    fi
     if [ "$rc" -eq 0 ]; then
         echo -e "${GREEN}PASS${NC}"
         PASS=$((PASS + 1))
@@ -39,6 +51,9 @@ test_end() {
         FAIL=$((FAIL + 1))
     fi
     CURRENT_TEST=""
+    _ASSERT_FAILED=0
+    _RESULT_REPORTED=1
+    return "$rc"
 }
 
 test_skip() {
@@ -53,6 +68,7 @@ assert_eq() {
         echo "ASSERT_EQ FAIL: $msg" >&2
         echo "  expected: '$expected'" >&2
         echo "  actual:   '$actual'" >&2
+        _ASSERT_FAILED=1
         return 1
     fi
 }
@@ -62,6 +78,7 @@ assert_ne() {
     if [ "$not_expected" = "$actual" ]; then
         echo "ASSERT_NE FAIL: $msg" >&2
         echo "  not-expected == actual: '$actual'" >&2
+        _ASSERT_FAILED=1
         return 1
     fi
 }
@@ -72,6 +89,7 @@ assert_contains() {
         echo "ASSERT_CONTAINS FAIL: $msg" >&2
         echo "  needle: '$needle'" >&2
         echo "  haystack: '$haystack'" >&2
+        _ASSERT_FAILED=1
         return 1
     fi
 }
@@ -82,6 +100,7 @@ assert_not_contains() {
         echo "ASSERT_NOT_CONTAINS FAIL: $msg" >&2
         echo "  haystack must not contain '$needle'" >&2
         echo "  haystack: '$haystack'" >&2
+        _ASSERT_FAILED=1
         return 1
     fi
 }
@@ -91,6 +110,7 @@ assert_empty() {
     if [ -n "$val" ]; then
         echo "ASSERT_EMPTY FAIL: $msg" >&2
         echo "  value: '$val'" >&2
+        _ASSERT_FAILED=1
         return 1
     fi
 }
@@ -99,23 +119,38 @@ assert_not_empty() {
     local val="$1" msg="${2:-}"
     if [ -z "$val" ]; then
         echo "ASSERT_NOT_EMPTY FAIL: $msg" >&2
+        _ASSERT_FAILED=1
         return 1
     fi
 }
 
+# Usage: assert_true <command> [args...]   (runs the command and checks its status)
+#    or: <command>; assert_true               (checks the previous command's $?)
 assert_true() {
     local rc=$?
+    if [ $# -gt 0 ]; then
+        rc=0
+        "$@" > /dev/null 2>&1 || rc=$?
+    fi
     if [ "$rc" -ne 0 ]; then
         echo "ASSERT_TRUE FAIL: expected 0 exit code, got $rc" >&2
+        _ASSERT_FAILED=1
         return 1
     fi
     return 0
 }
 
+# Usage: assert_false <command> [args...]   (runs the command and checks its status)
+#    or: <command>; assert_false               (checks the previous command's $?)
 assert_false() {
     local rc=$?
+    if [ $# -gt 0 ]; then
+        rc=0
+        "$@" > /dev/null 2>&1 || rc=$?
+    fi
     if [ "$rc" -eq 0 ]; then
         echo "ASSERT_FALSE FAIL: expected non-zero exit code, got 0" >&2
+        _ASSERT_FAILED=1
         return 1
     fi
     return 0
@@ -126,6 +161,7 @@ assert_file_exists() {
     if [ ! -f "$path" ]; then
         echo "ASSERT_FILE_EXISTS FAIL: $msg" >&2
         echo "  path: '$path'" >&2
+        _ASSERT_FAILED=1
         return 1
     fi
 }
@@ -135,6 +171,7 @@ assert_dir_exists() {
     if [ ! -d "$path" ]; then
         echo "ASSERT_DIR_EXISTS FAIL: $msg" >&2
         echo "  path: '$path'" >&2
+        _ASSERT_FAILED=1
         return 1
     fi
 }
@@ -144,7 +181,11 @@ assert_dir_exists() {
 # Create a temporary directory for test isolation, cleaned up on EXIT
 TEST_DIR=""
 mock_setup() {
-    TEST_DIR=$(mktemp -d "/tmp/freeze-diag-test.XXXXXX")
+    # run_tests pre-creates TEST_DIR so it can remove it itself even when a test
+    # replaces the EXIT trap; create one here only when called standalone.
+    if [ -z "${TEST_DIR:-}" ] || [ ! -d "$TEST_DIR" ]; then
+        TEST_DIR=$(mktemp -d -t freeze-diag-test.XXXXXX)
+    fi
     trap 'mock_teardown' EXIT
     export _TEST_DIR="$TEST_DIR"
     export FD_ROOT="$TEST_DIR/fd-root"
@@ -155,7 +196,22 @@ mock_setup() {
     export FD_PID_DIR="$TEST_DIR/fd-pid"
     mkdir -p "$FD_LOGS/sessions" "$FD_ARCHIVE" "$FD_REPORTS" "$FD_PID_DIR" "$FD_LIB"
     # Copy the actual library for collectors that source it
-    cp "$(dirname "$0")/../lib/lib_common.sh" "$FD_LIB/lib_common.sh" 2>/dev/null || true
+    cp "$_TR_DIR/../lib/lib_common.sh" "$FD_LIB/lib_common.sh" || {
+        echo "mock_setup: cannot copy lib_common.sh" >&2
+        return 1
+    }
+    # Hermetic environment: never touch the real home, user systemd or sudo.
+    export HOME="$TEST_DIR/home"
+    export XDG_CONFIG_HOME="$TEST_DIR/home/.config"
+    export XDG_RUNTIME_DIR="$TEST_DIR/run"
+    mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_RUNTIME_DIR" "$TEST_DIR/shimbin"
+    chmod 700 "$XDG_RUNTIME_DIR"
+    local _shim
+    for _shim in sudo systemctl visudo notify-send; do
+        printf '#!/bin/sh\necho "test shim: %s blocked" >&2\nexit 1\n' "$_shim" > "$TEST_DIR/shimbin/$_shim"
+        chmod +x "$TEST_DIR/shimbin/$_shim"
+    done
+    export PATH="$TEST_DIR/shimbin:$PATH"
     export FD_CPU_HWMON_PATH=""
     export FD_AMDGPU_HWMON_PATH=""
     export FD_NVME_HWMON_PATH=""
@@ -179,13 +235,14 @@ mock_setup() {
     export FD_DMESG_CMD="echo dmesg-mock"
     export FD_JOURNAL_CMD="echo journal-mock"
     export FD_AMDGPU_DEBUG_MASK_CMD="echo"
-    export FD_PSTORE_DUMP_BIN="/usr/local/bin/fd-pstore-dump"
+    export FD_PSTORE_DUMP_BIN="$TEST_DIR/no-such-fd-pstore-dump"
     export CURRENT_BOOT="deadbeef_boot_id"
     export SESSION_ID="${CURRENT_BOOT}_987654321"
 }
 
 mock_teardown() {
     if [ -n "${TEST_DIR:-}" ] && [ -d "$TEST_DIR" ]; then
+        chmod -R u+rwX "$TEST_DIR" 2>/dev/null || true
         rm -rf "$TEST_DIR" 2>/dev/null || true
     fi
 }
@@ -223,16 +280,34 @@ run_tests() {
     echo ""
 
     local funcs
-    funcs=$(declare -F | awk '{print $3}' | grep -E '^test_' | sort)
+    # Exclude harness helpers that merely share the test_ prefix.
+    funcs=$(declare -F | awk '{print $3}' | grep -E '^test_' \
+        | grep -vxE 'test_start|test_end|test_skip' | sort || true)
+    local func td rc
     for func in $funcs; do
         [ -n "$filter" ] && [[ "$func" != *"$filter"* ]] && continue
         total=$((total + 1))
+        td=$(mktemp -d -t freeze-diag-test.XXXXXX)
         (
-            mock_setup
-            trap 'mock_teardown' EXIT
-            "$func"
+            TEST_DIR="$td"
+            mock_setup || exit 1
+            rc=0
+            "$func" || rc=$?
+            if [ "${_ASSERT_FAILED:-0}" -ne 0 ] && [ "$rc" -eq 0 ]; then rc=1; fi
+            if [ -n "$CURRENT_TEST" ]; then
+                # test returned without calling test_end: report it here
+                (exit "$rc"); test_end || rc=$?
+            elif [ "${_RESULT_REPORTED:-0}" -eq 0 ] && [ "$rc" -ne 0 ] && [ "$rc" -ne 77 ]; then
+                echo -e "  ${RED}FAIL${NC} $func (no result line; exit $rc)"
+            fi
+            exit "$rc"
         )
-        local rc=$?
+        rc=$?
+        # Teardown regardless of what the test did to its EXIT trap.
+        if [ -n "$td" ] && [ -d "$td" ]; then
+            chmod -R u+rwX "$td" 2>/dev/null || true
+            rm -rf "$td" 2>/dev/null || true
+        fi
         case $rc in
             0) passed=$((passed + 1)) ;;
             77) skipped=$((skipped + 1)) ;;
@@ -249,6 +324,10 @@ run_tests() {
     echo -e "    Total: $total"
     echo -e "${BOLD}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
     echo ""
+    # Machine-readable line for run_tests.sh
+    echo "RESULT pass=$passed fail=$failed skip=$skipped total=$total"
 
-    return $failed
+    # Exit status must not wrap modulo 256
+    [ "$failed" -eq 0 ] || return 1
+    return 0
 }

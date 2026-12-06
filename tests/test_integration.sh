@@ -4,6 +4,59 @@
 
 source "$(dirname "$0")/test_runner.sh"
 
+# ── Hermetic environment (MUST run before any test) ─────────────
+# These tests exercise diag-start.sh --install/--uninstall. Everything that
+# could touch the real machine is redirected to a temp dir and replaced by
+# mock executables (scripts, not functions, so child bash processes see them).
+_REAL_HOME="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6 || true)"
+_REAL_HOME="${_REAL_HOME:-${HOME:-}}"
+_ITEST_ROOT="$(mktemp -d -t freeze-diag-itest.XXXXXX)"
+trap 'chmod -R u+rwX "$_ITEST_ROOT" 2>/dev/null; rm -rf "$_ITEST_ROOT"' EXIT
+
+export HOME="$_ITEST_ROOT/home"
+export XDG_CONFIG_HOME="$_ITEST_ROOT/home/.config"
+export XDG_RUNTIME_DIR="$_ITEST_ROOT/run"
+export FD_PID_DIR="$_ITEST_ROOT/pid"
+mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_RUNTIME_DIR" "$FD_PID_DIR" "$_ITEST_ROOT/bin"
+chmod 700 "$XDG_RUNTIME_DIR"
+
+# sudo is denied by default; individual tests install a more permissive mock.
+printf '#!/bin/sh\necho "itest mock: sudo denied" >&2\nexit 1\n' > "$_ITEST_ROOT/bin/sudo"
+for _m in systemctl visudo notify-send install; do
+    printf '#!/bin/sh\nexit 0\n' > "$_ITEST_ROOT/bin/$_m"
+done
+chmod +x "$_ITEST_ROOT"/bin/*
+export PATH="$_ITEST_ROOT/bin:$PATH"
+
+# Guard: abort the whole suite if isolation is not in effect.
+_itest_guard() {
+    local real="$1" p
+    if [ -z "$_ITEST_ROOT" ] || [ ! -d "$_ITEST_ROOT" ]; then
+        echo "ABORT: integration isolation dir missing" >&2; return 1
+    fi
+    if [ -n "$real" ] && { [ "$HOME" = "$real" ] || [ "$XDG_CONFIG_HOME" = "$real/.config" ]; }; then
+        echo "ABORT: HOME still points at the real home; refusing to run" >&2; return 1
+    fi
+    case "$HOME" in "$_ITEST_ROOT"/*) ;; *) echo "ABORT: HOME not under isolation dir" >&2; return 1 ;; esac
+    case "$XDG_CONFIG_HOME" in "$_ITEST_ROOT"/*) ;; *) echo "ABORT: XDG_CONFIG_HOME not isolated" >&2; return 1 ;; esac
+    case "$XDG_RUNTIME_DIR" in "$_ITEST_ROOT"/*) ;; *) echo "ABORT: XDG_RUNTIME_DIR not isolated" >&2; return 1 ;; esac
+    case "$FD_PID_DIR" in "$_ITEST_ROOT"/*) ;; *) echo "ABORT: FD_PID_DIR not isolated" >&2; return 1 ;; esac
+    for p in sudo systemctl visudo notify-send install; do
+        if [ "$(command -v "$p")" != "$_ITEST_ROOT/bin/$p" ]; then
+            echo "ABORT: $p does not resolve to the mock" >&2; return 1
+        fi
+    done
+}
+_itest_guard "$_REAL_HOME" || exit 1
+
+# Cheap per-test re-check (mock_setup re-points HOME again for every test).
+_itest_guard_home() {
+    if [ -z "${HOME:-}" ] || [ "$HOME" = "$_REAL_HOME" ] || [ "${XDG_CONFIG_HOME:-}" = "$_REAL_HOME/.config" ]; then
+        echo "ABORT: HOME is the real home during an install/uninstall test" >&2
+        return 1
+    fi
+}
+
 # ── Helpers ─────────────────────────────────────────────────────
 
 # Override current_boot_id for deterministic testing
@@ -423,6 +476,7 @@ test_integration_collector_stream_output_format() {
 
 test_integration_diag_start_uninstall_flow() {
     test_start "diag-start.sh --uninstall logic (mocked systemctl)"
+    _itest_guard_home || return 1
 
     local mock_bin="$TEST_DIR/bin"
     mkdir -p "$mock_bin"
@@ -433,11 +487,11 @@ test_integration_diag_start_uninstall_flow() {
 case "${1:-}" in
     --user)
         case "${2:-}" in
-            is-enabled|is-active) echo "inactive"; return 0 ;;
-            stop|disable|daemon-reload) return 0 ;;
-            *) return 0 ;;
+            is-enabled|is-active) echo "inactive"; exit 0 ;;
+            stop|disable|daemon-reload) exit 0 ;;
+            *) exit 0 ;;
         esac ;;
-    *) return 0 ;;
+    *) exit 0 ;;
 esac
 MOCK
     chmod +x "$mock_bin/systemctl"
@@ -494,6 +548,7 @@ MOCK
 
 test_integration_diag_start_install_flow() {
     test_start "diag-start.sh --install shows installer banner and steps"
+    _itest_guard_home || return 1
 
     local mock_bin="$TEST_DIR/bin"
     mkdir -p "$mock_bin"
@@ -512,11 +567,11 @@ MOCK
 case "${1:-}" in
     --user)
         case "${2:-}" in
-            is-enabled|is-active) echo "inactive"; return 0 ;;
-            daemon-reload|enable|start) return 0 ;;
-            *) return 0 ;;
+            is-enabled|is-active) echo "inactive"; exit 0 ;;
+            daemon-reload|enable|start) exit 0 ;;
+            *) exit 0 ;;
         esac ;;
-    *) return 0 ;;
+    *) exit 0 ;;
 esac
 MOCK
     chmod +x "$mock_bin/systemctl"
@@ -608,32 +663,19 @@ test_integration_check_sensitive_scan() {
 }
 
 test_integration_fd_pstore_dump_validation() {
-    test_start "fd-pstore-dump validation logic"
+    test_start "fd-pstore-dump refuses to run without root/sudo"
 
-    # Test argument validation by running the script logic in isolation
-    # We can't easily test the full script (requires root), but we can
-    # test the validation conditions individually.
-
-    # Create a mock dest dir
+    # Exercise the real helper (the full copy logic is covered by
+    # test_fd_pstore_dump.sh via its test seam). As a normal user it must
+    # refuse and must not create anything in the destination.
     local dest="$TEST_DIR/pstore-test-dest"
     mkdir -p "$dest"
-
-    # Verify dir exists
-    assert_dir_exists "$dest" "dest dir should exist" || return 1
-
-    # Create mock pstore directory structure to verify the copy logic works
-    local pstore_src="$TEST_DIR/var/lib/systemd/pstore"
-    mkdir -p "$pstore_src"
-    echo "dummy panic record" > "$pstore_src/dmesg.txt"
-
-    # Inline the copy logic (same as fd-pstore-dump does when run as root)
-    local out="$dest/pstore"
-    mkdir -p "$out"
-    ls -laR "$pstore_src" > "$out/listing-lib-systemd.txt" 2>/dev/null || true
-    cp -r -- "$pstore_src" "$out/copy-lib-systemd" 2>/dev/null
-
-    assert_dir_exists "$out" "pstore output dir should exist" || return 1
-    assert_file_exists "$out/copy-lib-systemd/dmesg.txt" "pstore records should be copied" || return 1
+    local rc=0
+    bash "$(dirname "$0")/../bin/fd-pstore-dump" "$dest" > /dev/null 2>&1 || rc=$?
+    if [ "$(id -u)" -ne 0 ]; then
+        assert_ne "0" "$rc" "helper must fail when not root" || return 1
+        assert_eq "0" "$(ls -A "$dest" | wc -l)" "dest must stay empty" || return 1
+    fi
 
     test_end
 }
