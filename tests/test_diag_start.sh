@@ -95,9 +95,11 @@ start_supervisor() {
     SUP_PID=$!
 }
 
-# Run a test body in a subshell with errexit so any failed assertion fails the test.
+# Run a test body in a subshell. The runner calls tests in an `||` context (errexit is
+# off there), and asserts record failures in a variable the subshell cannot export, so
+# the subshell ends by turning a recorded assertion failure into its exit status.
 run_body() {
-    ( set -e; trap cleanup_procs EXIT; "$@" )
+    ( set -e; trap cleanup_procs EXIT; "$@"; [ "${_ASSERT_FAILED:-0}" -eq 0 ] )
 }
 
 CUR_BOOT() { cat /proc/sys/kernel/random/boot_id; }
@@ -313,6 +315,108 @@ body_help() {
 test_help_text() {
     test_start "--help prints usage without starting anything"
     run_body body_help
+    test_end
+}
+
+
+# ── orphans, sleeper, shutdown hygiene ────────────────────────
+
+body_orphan_collector() {
+    hermetic_setup
+    export FD_MAX_RESTARTS=2
+    make_collector heartbeat 'exec 200>"'"$FD_PID_DIR"'/freeze-diag-heartbeat.lock"; flock -n 200 || exit 0
+trap "exit 0" TERM; while :; do sleep 0.2; done'
+    mkdir -p "$FD_PID_DIR"; chmod 700 "$FD_PID_DIR"
+    # An orphan from a SIGKILLed supervisor: own session, holds the lock
+    setsid bash "$FD_LIB/collector_heartbeat.sh" 200>&- > /dev/null 2>&1 &
+    wait_for '[ -s "$FD_PID_DIR/freeze-diag-heartbeat.pid" ]'
+    local orphan; orphan=$(cat "$FD_PID_DIR/freeze-diag-heartbeat.pid")
+    pid_alive "$orphan"
+    start_supervisor
+    wait_for 'grep -q "all collectors launched" "$FD_LOGS/diag_events.log"'
+    wait_for '! pid_alive '"$orphan"
+    wait_for '[ -s "$FD_PID_DIR/freeze-diag-heartbeat.pid" ] && [ "$(cat "$FD_PID_DIR/freeze-diag-heartbeat.pid")" != "'"$orphan"'" ]'
+    sleep 2.5
+    local ev; ev=$(cat "$FD_LOGS/diag_events.log")
+    assert_contains "$ev" "stopping orphan collector pid=$orphan"
+    assert_not_contains "$ev" "giving up"
+    assert_not_contains "$ev" "died"
+    assert_not_contains "$(cat "$TEST_DIR/start.out")" "No record of process"
+    pid_alive "$(cat "$FD_PID_DIR/freeze-diag-heartbeat.pid")"
+    kill -TERM "$SUP_PID"; wait "$SUP_PID" || true
+}
+test_new_supervisor_replaces_orphan_collectors() {
+    test_start "a new supervisor stops orphan collectors instead of giving up on them"
+    run_body body_orphan_collector
+    test_end
+}
+
+body_foreign_lock_not_deleted() {
+    hermetic_setup
+    make_collector heartbeat "$BODY_LOOP"
+    mkdir -p "$FD_PID_DIR"; chmod 700 "$FD_PID_DIR"
+    # Someone else (not a collector we can validate) holds the heartbeat lock
+    ( exec 9>"$FD_PID_DIR/freeze-diag-heartbeat.lock"; flock -n 9; exec sleep 30 ) &
+    local holder=$!
+    echo "$holder" > "$TEST_DIR/child_holder"
+    sleep 0.3
+    echo 424242 > "$FD_PID_DIR/freeze-diag-heartbeat.pid"
+    start_supervisor
+    wait_for 'grep -q "all collectors launched" "$FD_LOGS/diag_events.log"'
+    assert_contains "$(cat "$FD_LOGS/diag_events.log")" "heartbeat: another instance holds its lock"
+    assert_eq 424242 "$(cat "$FD_PID_DIR/freeze-diag-heartbeat.pid")" "foreign pidfile untouched"
+    kill -TERM "$SUP_PID"; wait "$SUP_PID" || true
+    assert_eq 424242 "$(cat "$FD_PID_DIR/freeze-diag-heartbeat.pid")" "still untouched after shutdown"
+}
+test_supervisor_never_deletes_pidfile_it_did_not_create() {
+    test_start "a lock held by a stranger is reported, and its pidfile is left alone"
+    run_body body_foreign_lock_not_deleted
+    test_end
+}
+
+body_sleeper_fd() {
+    hermetic_setup
+    make_collector heartbeat "$BODY_LOOP"
+    export FD_SUPERVISE_INTERVAL=30
+    start_supervisor
+    wait_for 'grep -q "all collectors launched" "$FD_LOGS/diag_events.log"'
+    sleep 0.3
+    local sl; sl=$(pgrep -P "$SUP_PID" -x sleep | head -1)
+    [ -n "$sl" ]
+    [ ! -e "/proc/$sl/fd/200" ]               # the interval sleeper does not hold the main lock
+    kill -TERM "$SUP_PID"; wait "$SUP_PID" || true
+    ! pid_alive "$sl"                         # and it does not outlive the supervisor
+    # an immediate restart is not blocked by a leftover lock holder
+    start_supervisor
+    wait_for 'grep -c "all collectors launched" "$FD_LOGS/diag_events.log" | grep -q 2'
+    kill -TERM "$SUP_PID"; wait "$SUP_PID" || true
+}
+test_interval_sleeper_does_not_hold_main_lock() {
+    test_start "the supervisor's interval sleep holds no lock and dies with it"
+    run_body body_sleeper_fd
+    test_end
+}
+
+body_gave_up_not_signalled() {
+    hermetic_setup
+    export FD_MAX_RESTARTS=1
+    make_collector heartbeat 'exit 1'
+    make_collector fast "$BODY_LOOP"
+    start_supervisor
+    wait_for 'grep -q "exceeded restart limit" "$FD_LOGS/diag_events.log"' 100
+    # Stand-in for a recycled pid: an unrelated process of ours that the given-up
+    # collector's old pid could now name must never be signalled at shutdown.
+    local old; old=$(grep -o 'heartbeat died (pid=[0-9]*' "$FD_LOGS/diag_events.log" | tail -1 | grep -o '[0-9]*$')
+    [ -n "$old" ]
+    kill -TERM "$SUP_PID"; wait "$SUP_PID" || true
+    # shutdown never touched the given-up pid: no kill attempt can show up as a
+    # collector tree stop for it
+    assert_not_contains "$(cat "$FD_LOGS/diag_events.log")" "stopping orphan"
+    assert_contains "$(cat "$FD_LOGS"/sessions/*_*.session)" '"status": "stopped"'
+}
+test_given_up_collector_is_not_signalled_at_shutdown() {
+    test_start "a collector the supervisor gave up on is skipped at shutdown"
+    run_body body_gave_up_not_signalled
     test_end
 }
 

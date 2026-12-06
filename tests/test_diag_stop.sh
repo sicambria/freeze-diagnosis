@@ -94,9 +94,11 @@ start_supervisor() {
     SUP_PID=$!
 }
 
-# Run a test body in a subshell with errexit so any failed assertion fails the test.
+# Run a test body in a subshell. The runner calls tests in an `||` context (errexit is
+# off there), and asserts record failures in a variable the subshell cannot export, so
+# the subshell ends by turning a recorded assertion failure into its exit status.
 run_body() {
-    ( set -e; trap cleanup_procs EXIT; "$@" )
+    ( set -e; trap cleanup_procs EXIT; "$@"; [ "${_ASSERT_FAILED:-0}" -eq 0 ] )
 }
 
 write_marker() { # id status [boot]

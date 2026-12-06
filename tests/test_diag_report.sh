@@ -95,9 +95,11 @@ start_supervisor() {
     SUP_PID=$!
 }
 
-# Run a test body in a subshell with errexit so any failed assertion fails the test.
+# Run a test body in a subshell. The runner calls tests in an `||` context (errexit is
+# off there), and asserts record failures in a variable the subshell cannot export, so
+# the subshell ends by turning a recorded assertion failure into its exit status.
 run_body() {
-    ( set -e; trap cleanup_procs EXIT; "$@" )
+    ( set -e; trap cleanup_procs EXIT; "$@"; [ "${_ASSERT_FAILED:-0}" -eq 0 ] )
 }
 
 CUR_BOOT() { cat /proc/sys/kernel/random/boot_id; }
@@ -185,7 +187,7 @@ test_only_pinned_sudo_commands_are_used() {
 
 body_marked_before_analysis() {
     setup_report sess_1
-    bash "$PROJ/diag-report.sh" --session sess_1 > /dev/null 2>&1
+    bash "$PROJ/diag-report.sh" --session sess_1 --mark-crashed > /dev/null 2>&1
     assert_contains "$(cat "$TEST_DIR/status_during_analysis")" '"status": "crashed"'
     assert_contains "$(cat "$FD_LOGS/sessions/sess_1.session")" '"status": "crashed"'
     assert_contains "$(cat "$FD_LOGS/sessions/sess_1.session")" "\"boot_id\": \"$OLD_BOOT\""
@@ -229,10 +231,10 @@ body_unknown_boot_fallback() {
     rm -f "$STUB_BOOTS"
     bash "$PROJ/diag-report.sh" --session sess_1 > /dev/null 2>&1
     local b; b=$(bundle_dir)
-    [ -f "$b/journal-prev-boot-tail.txt" ]          # falls back to -b -1
+    [ -f "$b/journal-prev-boot-tail.txt" ]          # no listing at all: falls back to -b -1
 }
 test_unmatched_boot_falls_back_to_previous_boot() {
-    test_start "when list-boots has no match, falls back to -b -1"
+    test_start "without any boot listing, falls back to -b -1"
     run_body body_unknown_boot_fallback
     test_end
 }
@@ -313,6 +315,121 @@ body_usage() {
 test_usage_errors() {
     test_start "missing or unknown arguments exit 1"
     run_body body_usage
+    test_end
+}
+
+
+body_boot_not_listed() {
+    setup_report sess_1
+    printf -- '-1 %s Tue 2024 — Tue 2024\n 0 %s x — y\n' "ffffffffffffffffffffffffffffffff" "$(CUR_BOOT | tr -d -)" > "$STUB_BOOTS"
+    bash "$PROJ/diag-report.sh" --session sess_1 > /dev/null 2>&1
+    local b; b=$(bundle_dir)
+    [ ! -f "$b/journal-prev-boot-tail.txt" ]        # -1 is another boot's journal
+    [ ! -f "$b/journal-prev-boot-faults.txt" ]
+    assert_contains "$(cat "$b/MANIFEST.txt")" "not found in the journal"
+}
+test_listed_journal_without_crashed_boot_saves_nothing() {
+    test_start "a listing that lacks the crashed boot records a note, not -b -1"
+    run_body body_boot_not_listed
+    test_end
+}
+
+body_faults_capped() {
+    setup_report sess_1
+    { for i in $(seq 1 5000); do echo "kernel: BUG: fault $i"; done; } > "$STUB_JOURNAL"
+    bash "$PROJ/diag-report.sh" --session sess_1 > /dev/null 2>&1
+    assert_eq 2000 "$(wc -l < "$(bundle_dir)/journal-prev-boot-faults.txt")"
+}
+test_fault_lines_are_capped() {
+    test_start "journal-prev-boot-faults.txt is capped at 2000 lines"
+    run_body body_faults_capped
+    test_end
+}
+
+body_post_reboot_excluded() {
+    setup_report sess_1
+    local s="$FD_LOGS/sessions/sess_1.session"
+    sed -i 's/"started_at": "[^"]*"/"started_at": "2024-01-01T00:00:00+00:00"/' "$s"
+    sed -i 's/"pid": 99999999/"status_x": "",\n  "detected_at": "2024-06-01T12:00:00+00:00"/' "$s"
+    sed -i 's/"status": "running"/"status": "crashed"/' "$s"
+    : > "$FD_LOGS/pre.log";  touch -d '2024-06-01 11:59:00' "$FD_LOGS/pre.log"
+    : > "$FD_LOGS/post.log"; touch -d '2024-06-01 12:30:00' "$FD_LOGS/post.log"
+    : > "$FD_LOGS/context_other_sess.log"; touch -d '2024-06-01 11:59:30' "$FD_LOGS/context_other_sess.log"
+    bash "$PROJ/diag-report.sh" --session sess_1 > /dev/null 2>&1
+    local b; b=$(bundle_dir)
+    [ -f "$b/segments/pre.log" ]
+    [ ! -f "$b/segments/post.log" ]
+    [ ! -f "$b/segments/context_other_sess.log" ]
+}
+test_bundle_excludes_post_reboot_segments() {
+    test_start "bundle segments are bounded by the crash detection time"
+    run_body body_post_reboot_excluded
+    test_end
+}
+
+body_bundle_before_analysis() {
+    setup_report sess_1
+    cat > "$PROJ/diag-analyze.sh" <<'AEOF'
+#!/bin/bash
+ls -d "$FD_ARCHIVE"/crash_* > "$TEST_DIR/bundle_at_analysis" 2>&1
+out=""
+while [ $# -gt 0 ]; do [ "$1" = --output ] && out="$2"; shift; done
+printf 'REPORT\nHIGH  GPU hang\n' > "$out"
+AEOF
+    bash "$PROJ/diag-report.sh" --session sess_1 > /dev/null 2>&1
+    assert_contains "$(cat "$TEST_DIR/bundle_at_analysis")" "crash_sess_1_"
+    local b; b=$(bundle_dir)
+    [ -f "$b/MANIFEST.txt" ]
+    ls "$b"/crash_sess_1_*.txt > /dev/null        # report attached afterwards
+}
+test_bundle_is_built_before_analysis() {
+    test_start "the crash bundle exists before the analysis starts"
+    run_body body_bundle_before_analysis
+    test_end
+}
+
+body_bundle_only_then_skip() {
+    setup_report sess_1
+    bash "$PROJ/diag-report.sh" --session sess_1 --bundle-only > /dev/null 2>&1
+    assert_eq 1 "$(ls -d "$FD_ARCHIVE"/crash_* | wc -l)"
+    [ ! -e "$TEST_DIR/status_during_analysis" ]
+    [ -z "$(ls "$FD_REPORTS" 2>/dev/null)" ]
+    bash "$PROJ/diag-report.sh" --session sess_1 --skip-bundle > /dev/null 2>&1
+    assert_eq 1 "$(ls -d "$FD_ARCHIVE"/crash_* | wc -l)" "skip-bundle reuses the bundle"
+    ls "$(bundle_dir)"/crash_sess_1_*.txt > /dev/null
+}
+test_bundle_only_and_skip_bundle_modes() {
+    test_start "--bundle-only builds just the bundle; --skip-bundle reuses it"
+    run_body body_bundle_only_then_skip
+    test_end
+}
+
+body_unique_report_names() {
+    setup_report sess_1
+    write_marker sess_2 "$OLD_BOOT"
+    bash "$PROJ/diag-report.sh" --session sess_1 > /dev/null 2>&1
+    bash "$PROJ/diag-report.sh" --session sess_2 > /dev/null 2>&1
+    bash "$PROJ/diag-report.sh" --session sess_1 > /dev/null 2>&1
+    assert_eq 3 "$(ls "$FD_REPORTS" | wc -l)" "no report overwritten"
+    ls "$FD_REPORTS" | grep -q 'crash_sess_2_'
+}
+test_report_filenames_are_unique() {
+    test_start "report files carry the session id and never overwrite each other"
+    run_body body_unique_report_names
+    test_end
+}
+
+body_no_relabel() {
+    setup_report sess_1
+    bash "$PROJ/diag-report.sh" --session sess_1 > /dev/null 2>&1
+    assert_contains "$(cat "$FD_LOGS/sessions/sess_1.session")" '"status": "running"'
+    write_marker sess_3 "$OLD_BOOT" stopped
+    bash "$PROJ/diag-report.sh" --session sess_3 --mark-crashed > /dev/null 2>&1
+    assert_contains "$(cat "$FD_LOGS/sessions/sess_3.session")" '"status": "stopped"'
+}
+test_manual_report_does_not_relabel_live_session() {
+    test_start "a manual report never marks a running or stopped session crashed"
+    run_body body_no_relabel
     test_end
 }
 

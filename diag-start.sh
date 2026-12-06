@@ -38,6 +38,16 @@ if [ "${1:-}" = "--install" ]; then
         exit 1
     fi
 
+    # The unit's ExecStart carries this directory as an executable path, where
+    # systemd does no $-expansion and rejects quotes and backslashes outright.
+    case "$SCRIPT_DIR" in
+        *[\$\"\\]*|*$'\n'*)
+            echo "  [FAIL] The install directory contains a character the systemd unit cannot hold:"
+            echo "         \$  \"  \\  or a newline. Move the toolkit to a plain path and re-run --install."
+            echo "         ($SCRIPT_DIR)"
+            exit 1 ;;
+    esac
+
     # sudo works from cached credentials, or we have a terminal to ask on.
     # The shipped sudoers drop-in pins exact commands, so a bare probe such as
     # "sudo -n true" says nothing about it; "sudo -v" only asks for credentials.
@@ -114,16 +124,12 @@ if [ "${1:-}" = "--install" ]; then
     echo "── Step 2/4: systemd user service ──"
     mkdir -p "$SYSTEMD_DIR"
 
-    # Point the unit at the directory this script runs from. The path is
-    # escaped for systemd (it sits inside double quotes, where backslash,
-    # double quote, % and $ are special). Done with bash expansion rather than
-    # sed so that &, | and \ in the path cannot corrupt the replacement.
+    # Point the unit at the directory this script runs from. Only % needs
+    # escaping (as %%): $, " and \ were refused above. Spaces work because the
+    # unit quotes the executable. Done with bash expansion rather than sed so
+    # that & and | in the path cannot corrupt the replacement.
     shopt -u patsub_replacement 2>/dev/null || true
-    UNIT_DIR="$SCRIPT_DIR"
-    UNIT_DIR="${UNIT_DIR//\\/\\\\}"
-    UNIT_DIR="${UNIT_DIR//\"/\\\"}"
-    UNIT_DIR="${UNIT_DIR//%/%%}"
-    UNIT_DIR="${UNIT_DIR//\$/\$\$}"
+    UNIT_DIR="${SCRIPT_DIR//%/%%}"
     UNIT_TEXT="$(cat "$SERVICE_SRC"; echo x)"
     UNIT_TEXT="${UNIT_TEXT%x}"
     SERVICE_TMP="$(mktemp)"
@@ -424,23 +430,42 @@ SESSIONEOF
     mv -f "$sf.tmp.$$" "$sf"
 }
 
+# True when pid is a live process that still runs a freeze-diag collector
+# (a reaped or recycled pid never matches).
+is_live_collector() {
+    local pid="${1:-}" cmd
+    proc_alive "$pid" || return 1
+    cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null) || return 1
+    [[ "$cmd" == *collector_* ]]
+}
+
 stop_all_collectors() {
     local name pid i alive
-    for name in "${!CPID[@]}"; do signal_collector_tree TERM "${CPID[$name]}"; done
+    local -a live=()
+    # Only collectors still running as such: never a pid that was reaped or
+    # given up on (it may have been recycled by an unrelated process).
+    for name in "${!CPID[@]}"; do
+        [ -z "${GAVE_UP[$name]:-}" ] || continue
+        is_live_collector "${CPID[$name]}" && live+=("$name")
+    done
+    for name in "${live[@]}"; do signal_collector_tree TERM "${CPID[$name]}"; done
     for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
         alive=0
-        for name in "${!CPID[@]}"; do
+        for name in "${live[@]}"; do
             proc_alive "${CPID[$name]}" && alive=1
         done
         [ "$alive" -eq 0 ] && break
         sleep 0.2
     done
-    for name in "${!CPID[@]}"; do
+    for name in "${live[@]}"; do
         pid="${CPID[$name]}"
-        signal_collector_tree KILL "$pid"
+        is_live_collector "$pid" && signal_collector_tree KILL "$pid"
         wait "$pid" 2>/dev/null || true
-        rm -f "$FD_PID_DIR/freeze-diag-$name.pid"
+        # Remove the pidfile only if it is still ours
+        [ "$(cat "$FD_PID_DIR/freeze-diag-$name.pid" 2>/dev/null || true)" = "$pid" ] \
+            && rm -f "$FD_PID_DIR/freeze-diag-$name.pid"
     done
+    return 0
 }
 
 SHUTTING_DOWN=0
@@ -452,6 +477,7 @@ trap_cleanup() {
     [ "$SHUTTING_DOWN" -eq 0 ] || return 0
     SHUTTING_DOWN=1
     trap - EXIT TERM INT
+    [ -z "${sleeper:-}" ] || kill "$sleeper" 2>/dev/null || true
     echo "[$(date --iso-8601=seconds)] diag-start: shutting down (exit=$rc)" >> "$FD_LOGS/diag_events.log"
     stop_all_collectors
     # Mark this session as stopped so crash detection doesn't false-fire
@@ -540,11 +566,25 @@ if [ "${#CRASHED_SESSIONS[@]}" -gt 0 ]; then
         # restart cannot detect and report the same crash a second time.
         mark_session_crashed "$cs" || true
     done
-    # Run diag-report.sh in background (don't block startup)
+    # 1) Freeze the crash bundle synchronously (bounded), before the collectors
+    #    start and before anything slow or interruptible: the crashed boot's
+    #    journal is out of reach after the next reboot. systemd waits for the
+    #    service's start, so a quick logout cannot lose it. Interruptible by TERM.
+    for cs in "${CRASHED_SESSIONS[@]}"; do
+        if command -v timeout > /dev/null 2>&1; then
+            timeout "${FD_BUNDLE_TIMEOUT:-45}" bash "$SCRIPT_DIR/diag-report.sh" --session "$cs" --bundle-only \
+                >> "$FD_LOGS/diag_events.log" 2>&1 200>&- &
+        else
+            bash "$SCRIPT_DIR/diag-report.sh" --session "$cs" --bundle-only \
+                >> "$FD_LOGS/diag_events.log" 2>&1 200>&- &
+        fi
+        wait "$!" 2>/dev/null || true
+    done
+    # 2) Analysis + notification in the background (don't block startup)
     (
         trap - EXIT TERM INT     # the subshell must not run the supervisor's cleanup
         for cs in "${CRASHED_SESSIONS[@]}"; do
-            bash "$SCRIPT_DIR/diag-report.sh" --session "$cs" >> "$FD_LOGS/diag_events.log" 2>&1 || true
+            bash "$SCRIPT_DIR/diag-report.sh" --session "$cs" --skip-bundle >> "$FD_LOGS/diag_events.log" 2>&1 || true
         done
     ) 200>&- &
 fi
@@ -573,11 +613,59 @@ launch_collector() {
     CPID[$name]=$!
 }
 
+# A previous supervisor that died by SIGKILL leaves its setsid collectors
+# running, still holding their locks. The main lock is ours, so a collector
+# named by a pidfile in OUR runtime dir is such an orphan: stop its process
+# group before launching, or the new collectors would exit on the lock and be
+# mistaken for crashes. Validated by command line (the collector's own script)
+# and ownership; pidfiles are never deleted here.
+reap_orphan_collectors() {
+    local entry name pf pid cmd i found=0
+    local -a pids=()
+    for entry in "${COLLECTORS[@]}"; do
+        name="${entry%%:*}"
+        pf="$FD_PID_DIR/freeze-diag-$name.pid"
+        [ -f "$pf" ] || continue
+        pid=$(cat "$pf" 2>/dev/null || true)
+        [[ "$pid" =~ ^[0-9]+$ ]] && [ "$pid" != "$$" ] || continue
+        proc_alive "$pid" && [ -O "/proc/$pid" ] || continue
+        cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null) || continue
+        [[ "$cmd" == *"collector_${name}.sh"* ]] || continue
+        pids+=("$pid")
+    done
+    for pid in "${pids[@]}"; do
+        echo "[$(ts_iso)] diag-start: stopping orphan collector pid=$pid from a previous supervisor" >> "$FD_LOGS/diag_events.log"
+        signal_collector_tree TERM "$pid"; found=1
+    done
+    [ "$found" -eq 1 ] || return 0
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+        found=0
+        for pid in "${pids[@]}"; do proc_alive "$pid" && found=1; done
+        [ "$found" -eq 0 ] && break
+        sleep 0.2
+    done
+    for pid in "${pids[@]}"; do
+        if proc_alive "$pid"; then signal_collector_tree KILL "$pid"; fi
+    done
+    return 0
+}
+reap_orphan_collectors
+
+# True when another process still holds the collector's instance lock.
+collector_lock_held() {
+    ! ( flock -n 9 ) 9>"$FD_PID_DIR/freeze-diag-$1.lock" 2>/dev/null
+}
+
 for entry in "${COLLECTORS[@]}"; do
     name="${entry%%:*}"
     script="${entry##*:}"
     if [ -x "$script" ] || [ -f "$script" ]; then
         CSCRIPT[$name]="$script"
+        if collector_lock_held "$name"; then
+            GAVE_UP[$name]=1
+            echo "[$(ts_iso)] diag-start: $name: another instance holds its lock, not launching" >> "$FD_LOGS/diag_events.log"
+            continue
+        fi
         launch_collector "$name" "$script"
         echo "[$(ts_iso)] diag-start: launched $name (pid=${CPID[$name]})" >> "$FD_LOGS/diag_events.log"
     else
@@ -594,11 +682,12 @@ SUPERVISE_INTERVAL="${FD_SUPERVISE_INTERVAL:-10}"
 while true; do
     # Wake on the interval, or as soon as any child exits; a trapped TERM/INT
     # interrupts "wait" immediately instead of waiting out a foreground sleep.
-    sleep "$SUPERVISE_INTERVAL" &
+    sleep "$SUPERVISE_INTERVAL" 200>&- &
     sleeper=$!
-    wait -n 2>/dev/null || true
+    { wait -n; } 2>/dev/null || true
     kill "$sleeper" 2>/dev/null || true
-    wait "$sleeper" 2>/dev/null || true
+    { wait "$sleeper"; } 2>/dev/null || true
+    sleeper=""
 
     # Check if we should still be running
     if [ ! -f "$MAIN_PIDFILE" ]; then
@@ -611,18 +700,27 @@ while true; do
         cpid="${CPID[$name]}"
         proc_alive "$cpid" && continue
 
-        wait "$cpid" 2>/dev/null || true         # reap the zombie
+        { wait "$cpid"; } 2>/dev/null || true    # reap the zombie
         signal_collector_tree KILL "$cpid"       # leftover sudo/dmesg/journalctl holding locks
         RC=$(( ${RESTARTS[$name]:-0} + 1 ))
         RESTARTS[$name]=$RC
         echo "[$(ts_iso)] diag-start: $name died (pid=$cpid), restart #$RC" >> "$FD_LOGS/diag_events.log"
         if [ "$RC" -le "$MAX_RESTARTS" ]; then
-            rm -f "$FD_PID_DIR/freeze-diag-$name.pid"
-            sleep "${FD_RESTART_DELAY:-1}"
+            # Remove the pidfile only if it still names the dead collector
+            [ "$(cat "$FD_PID_DIR/freeze-diag-$name.pid" 2>/dev/null || true)" = "$cpid" ] \
+                && rm -f "$FD_PID_DIR/freeze-diag-$name.pid"
+            sleep "${FD_RESTART_DELAY:-1}" 200>&-
+            if collector_lock_held "$name"; then
+                GAVE_UP[$name]=1
+                unset 'CPID[$name]'
+                echo "[$(ts_iso)] diag-start: $name: another instance holds its lock, not restarting" >> "$FD_LOGS/diag_events.log"
+                continue
+            fi
             launch_collector "$name" "${CSCRIPT[$name]}"
             echo "[$(ts_iso)] diag-start: restarted $name (pid=${CPID[$name]})" >> "$FD_LOGS/diag_events.log"
         else
             GAVE_UP[$name]=1
+            unset 'CPID[$name]'      # reaped: its pid must never be signalled again
             echo "[$(ts_iso)] diag-start: $name exceeded restart limit ($RC), giving up" >> "$FD_LOGS/diag_events.log"
         fi
     done

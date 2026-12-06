@@ -12,6 +12,8 @@ Restart=no
 StandardOutput=journal
 StandardError=journal
 KillMode=mixed
+# diag-start exits 143/130 on a clean TERM/INT shutdown: that is a normal stop.
+SuccessExitStatus=143 130
 TimeoutStopSec=10
 
 [Install]

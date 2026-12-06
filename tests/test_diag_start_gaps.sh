@@ -95,9 +95,11 @@ start_supervisor() {
     SUP_PID=$!
 }
 
-# Run a test body in a subshell with errexit so any failed assertion fails the test.
+# Run a test body in a subshell. The runner calls tests in an `||` context (errexit is
+# off there), and asserts record failures in a variable the subshell cannot export, so
+# the subshell ends by turning a recorded assertion failure into its exit status.
 run_body() {
-    ( set -e; trap cleanup_procs EXIT; "$@" )
+    ( set -e; trap cleanup_procs EXIT; "$@"; [ "${_ASSERT_FAILED:-0}" -eq 0 ] )
 }
 
 install_run() { # extra args to diag-start.sh --install; env FD_SETPRIV_BIN default true-ish
@@ -293,6 +295,53 @@ body_refuse_root_like() {
 test_install_rejects_unsafe_user_name() {
     test_start "install rejects user names that cannot go into sudoers"
     run_body body_refuse_root_like
+    test_end
+}
+
+
+body_unit_refuses_special_chars() {
+    local c bad rc
+    for c in '$' '"' '\'; do
+        bad="$TEST_DIR/p${c}q"
+        hermetic_setup "$bad"
+        rc=0
+        FD_SETPRIV_BIN=/bin/true bash "$bad/diag-start.sh" --install < /dev/null > "$TEST_DIR/inst.out" 2>&1 || rc=$?
+        assert_eq 1 "$rc" "install refuses a path containing $c"
+        assert_contains "$(cat "$TEST_DIR/inst.out")" "cannot hold"
+        [ ! -f "$XDG_CONFIG_HOME/systemd/user/freeze-diag.service" ]
+        assert_not_contains "$(cat "$CALLS")" "visudo" "refused before any privileged step"
+    done
+}
+test_install_refuses_unit_hostile_paths() {
+    test_start "install: a path with \$, \" or backslash is refused with a clear message"
+    run_body body_unit_refuses_special_chars
+    test_end
+}
+
+body_unit_success_exit() {
+    local u; u=$(cat "$REPO_DIR/freeze-diag.service")
+    assert_contains "$u" "SuccessExitStatus=143"
+    assert_contains "$u" "KillMode=mixed"
+}
+test_unit_treats_term_exit_as_success() {
+    test_start "unit: exit 143 after TERM counts as a clean stop"
+    run_body body_unit_success_exit
+    test_end
+}
+
+body_unit_verifies() {
+    command -v systemd-analyze > /dev/null 2>&1 || return 77
+    local special="$TEST_DIR/My Proj%x&y|z"
+    hermetic_setup "$special"
+    FD_SETPRIV_BIN=/bin/true bash "$special/diag-start.sh" --install < /dev/null > "$TEST_DIR/inst.out" 2>&1
+    local out
+    out=$(systemd-analyze --user verify "$XDG_CONFIG_HOME/systemd/user/freeze-diag.service" 2>&1 || true)
+    assert_not_contains "$out" "special characters"
+    assert_not_contains "$out" "SuccessExitStatus"
+}
+test_unit_passes_systemd_verify() {
+    test_start "unit: systemd-analyze finds no syntax problem (spaces and % in the path)"
+    run_body body_unit_verifies
     test_end
 }
 
