@@ -1,48 +1,52 @@
 #!/bin/bash
 # collector_heartbeat.sh — 1-second durable heartbeat
-# Source lib_common.sh first.
 # Usage: bash collector_heartbeat.sh
+# Can also be sourced (tests): the main loop only runs when executed directly.
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/lib_common.sh"
 
 STREAM="heartbeat"
 PIDFILE="$FD_PID_DIR/freeze-diag-$STREAM.pid"
 INTERVAL="${FD_HEARTBEAT_INTERVAL:-1}"
 SEGMENT="${FD_HEARTBEAT_SEGMENT:-600}"
-
-# Primary guard: flock (survives orphans)
-flock_instance_guard "$FD_PID_DIR/freeze-diag-$STREAM.lock"
-
-# Secondary guard: PID file (for logging stale duplicates)
-if is_running "$PIDFILE"; then
-    echo "[$(ts_iso)] heartbeat: already running (pid=$(cat "$PIDFILE"))" >&2
-    exit 0
-fi
-write_pidfile "$PIDFILE"
-trap "cleanup_pidfile '$PIDFILE'; trap_exit_handler '$STREAM'" EXIT TERM INT
-
-open_segment "$STREAM" "$SEGMENT"
 COUNTER=0
 
-while true; do
-    NOW=$(ts_epochns)
-    LINE="$NOW HEARTBEAT $COUNTER"
+# One heartbeat: roll the segment if due, write one durable line.
+heartbeat_step() {
+    local now line
+    now=$(ts_epochns)
+    line="$now HEARTBEAT $COUNTER"
 
-    # Check segment rollover
     if should_roll_segment "$SEGMENT"; then
         open_segment "$STREAM" "$SEGMENT"
     fi
 
-    durable_line "$FD_CURRENT_SEGMENT" "$LINE"
+    durable_line "$FD_CURRENT_SEGMENT" "$line"
 
     COUNTER=$((COUNTER + 1))
 
     # Periodic cleanup every 60 beats
     if [ $((COUNTER % 60)) -eq 0 ]; then
-        cleanup_old_segments "$STREAM" &
-        size_check_and_prune &
+        prune_async "$STREAM"
     fi
+}
 
-    sleep "$INTERVAL" 2>/dev/null || sleep 1
-done
+main() {
+    # The flock is the single authoritative instance guard (released by the
+    # kernel on any exit, including SIGKILL); a pidfile check after it could
+    # only produce false "already running" results from a recycled PID.
+    flock_instance_guard "$FD_PID_DIR/freeze-diag-$STREAM.lock"
+    write_pidfile "$PIDFILE"
+    install_collector_traps "$STREAM" "$PIDFILE"
+
+    open_segment "$STREAM" "$SEGMENT"
+    while true; do
+        heartbeat_step
+        fd_sleep "$INTERVAL"
+    done
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    main "$@"
+fi

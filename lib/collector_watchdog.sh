@@ -2,8 +2,9 @@
 # collector_watchdog.sh — 10-second per-process monitoring
 # Tracks opencode, kilo-cli and child processes
 # Usage: bash collector_watchdog.sh
+# Can also be sourced (tests): the main loop only runs when executed directly.
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/lib_common.sh"
 
 STREAM="watchdog"
@@ -11,17 +12,6 @@ PIDFILE="$FD_PID_DIR/freeze-diag-$STREAM.pid"
 INTERVAL="${FD_WATCHDOG_INTERVAL:-10}"
 SEGMENT="${FD_WATCHDOG_SEGMENT:-600}"
 
-# Primary guard: flock (survives orphans)
-flock_instance_guard "$FD_PID_DIR/freeze-diag-$STREAM.lock"
-
-if is_running "$PIDFILE"; then
-    echo "[$(ts_iso)] watchdog: already running" >&2
-    exit 0
-fi
-write_pidfile "$PIDFILE"
-trap "cleanup_pidfile '$PIDFILE'; trap_exit_handler '$STREAM'" EXIT TERM INT
-
-open_segment "$STREAM" "$SEGMENT"
 COUNTER=0
 
 collect_for_pid() {
@@ -36,45 +26,54 @@ collect_for_pid() {
     read -r state rss vsz pcpu pmem threads etime <<< "$info"
 
     local fds inotify dri fd_stats
-    fd_stats=$(proc_fd_stats "$pid" 2>/dev/null || echo "0 0 0")
+    fd_stats=$(proc_fd_stats "$pid" 2>/dev/null || echo "NA NA NA")
     read -r fds inotify dri <<< "$fd_stats"
 
-    rss_mb=$(awk "BEGIN {printf \"%.1f\", $rss/1024}" 2>/dev/null || echo "0")
-    vsz_mb=$(awk "BEGIN {printf \"%.1f\", $vsz/1024}" 2>/dev/null || echo "0")
+    [[ "$rss" =~ ^[0-9]+$ ]] || rss=0
+    [[ "$vsz" =~ ^[0-9]+$ ]] || vsz=0
+    local rss_mb vsz_mb
+    rss_mb="$((rss / 1024)).$(( (rss % 1024) * 10 / 1024 ))"
+    vsz_mb="$((vsz / 1024)).$(( (vsz % 1024) * 10 / 1024 ))"
 
-    # Get children (single line, semicolon-separated, no leading comma)
-    local children
-    children=$(ps --ppid "$pid" -o pid=,comm= --no-headers 2>/dev/null | awk '{printf "%s,%s;", $1, $2}' | sed 's/;$/;/g')
+    # Children as "pid,comm;" records. comm is the last ps column and may
+    # contain spaces; separators inside it become '_'.
+    local children="" cpid ccomm
+    while read -r cpid ccomm; do
+        [ -n "$cpid" ] || continue
+        ccomm=${ccomm//[ |;,]/_}
+        children+="$cpid,$ccomm;"
+    done < <(ps --ppid "$pid" -o pid=,comm= --no-headers 2>/dev/null)
 
     printf '%s|target=%s|pid=%s|st=%s|rss=%s|vsz=%s|cpu=%s|mem=%s|thr=%s|fd=%s|inot=%s|dri=%s|etime=%s|children=%s\n' \
         "$now" "$label" "$pid" "$state" "$rss_mb" "$vsz_mb" "$pcpu" "$pmem" "$threads" "$fds" "$inotify" "$dri" "$etime" "$children"
 }
 
-while true; do
-    NOW=$(ts_epoch)
+# One sample of all configured targets.
+watchdog_step() {
+    local now target pids pid line any_found=0
+    now=$(ts_epoch)
 
     if should_roll_segment "$SEGMENT"; then
         open_segment "$STREAM" "$SEGMENT"
     fi
 
-    ANY_FOUND=0
-    for TARGET in $FD_TARGETS; do
-        PIDS=$(find_target_pids "$TARGET")
-        if [ -z "$PIDS" ]; then
-            echo "$NOW|target=$TARGET|status=NOT_FOUND" >> "$FD_CURRENT_SEGMENT"
+    for target in $FD_TARGETS; do
+        pids=$(find_target_pids "$target")
+        if [ -z "$pids" ]; then
+            echo "$now|target=$target|status=NOT_FOUND" >> "$FD_CURRENT_SEGMENT"
         else
-            for pid in $PIDS; do
-                LINE=$(collect_for_pid "$pid" "$TARGET" "$NOW")
-                if [ -n "$LINE" ]; then
-                    echo "$LINE" >> "$FD_CURRENT_SEGMENT"
-                    ANY_FOUND=1
+            for pid in $pids; do
+                line=$(collect_for_pid "$pid" "$target" "$now")
+                if [ -n "$line" ]; then
+                    echo "$line" >> "$FD_CURRENT_SEGMENT"
+                    any_found=1
                 fi
             done
         fi
     done
 
-    if [ "$ANY_FOUND" -eq 0 ]; then
-        echo "$NOW|status=NO_TARGETS" >> "$FD_CURRENT_SEGMENT"
+    if [ "$any_found" -eq 0 ]; then
+        echo "$now|status=NO_TARGETS" >> "$FD_CURRENT_SEGMENT"
     fi
 
     # One fdatasync per cycle: an instant kernel death must not lose
@@ -83,9 +82,22 @@ while true; do
 
     COUNTER=$((COUNTER + 1))
     if [ $((COUNTER % 12)) -eq 0 ]; then
-        cleanup_old_segments "$STREAM" &
-        size_check_and_prune &
+        prune_async "$STREAM"
     fi
+}
 
-    sleep "$INTERVAL" 2>/dev/null || sleep 10
-done
+main() {
+    flock_instance_guard "$FD_PID_DIR/freeze-diag-$STREAM.lock"
+    write_pidfile "$PIDFILE"
+    install_collector_traps "$STREAM" "$PIDFILE"
+
+    open_segment "$STREAM" "$SEGMENT"
+    while true; do
+        watchdog_step
+        fd_sleep "$INTERVAL"
+    done
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    main "$@"
+fi

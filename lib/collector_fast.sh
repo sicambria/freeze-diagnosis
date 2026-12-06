@@ -2,34 +2,23 @@
 # collector_fast.sh — 5-second fast metrics
 # PSI pressure, load, swap, temps, OOM count, top procs
 # Usage: bash collector_fast.sh
+# Can also be sourced (tests): the main loop only runs when executed directly.
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/lib_common.sh"
 
 STREAM="fast"
 PIDFILE="$FD_PID_DIR/freeze-diag-$STREAM.pid"
 INTERVAL="${FD_FAST_INTERVAL:-5}"
 SEGMENT="${FD_FAST_SEGMENT:-600}"
-
-# Primary guard: flock (survives orphans)
-flock_instance_guard "$FD_PID_DIR/freeze-diag-$STREAM.lock"
-
-# Resolve hwmon paths by chip name (hwmonN numbering varies per boot)
-fd_resolve_hwmons
-
-if is_running "$PIDFILE"; then
-    echo "[$(ts_iso)] fast: already running" >&2
-    exit 0
-fi
-write_pidfile "$PIDFILE"
-trap "cleanup_pidfile '$PIDFILE'; trap_exit_handler '$STREAM'" EXIT TERM INT
-
-open_segment "$STREAM" "$SEGMENT"
 COUNTER=0
 LAST_OOM=0
+# Cache Xorg PID across iterations to avoid pgrep every cycle
+CACHED_XORG_PID=""
 
 read_pressure() {
     local f="$1" field="${2:-some}" result=0 part
+    [ -r "$f" ] || { echo "0"; return; }
     while IFS=' ' read -ra parts; do
         [[ ${parts[0]} == "$field" ]] || continue
         for part in "${parts[@]}"; do
@@ -44,101 +33,154 @@ read_pressure() {
 
 read_temp() {
     local path="$1" val tenths
-    val=$(<"$path" 2>/dev/null) || { echo "0"; return; }
+    # (a redirect inside $(<file ...) disables the builtin read form and
+    # yields an empty string, so use read)
+    [ -r "$path" ] || { echo "0"; return; }
+    { read -r val < "$path"; } 2>/dev/null || { echo "0"; return; }
     val=${val//[[:space:]]/}
-    [[ -n "$val" ]] || { echo "0"; return; }
+    [[ "$val" =~ ^-?[0-9]+$ ]] || { echo "0"; return; }
     tenths=$(( (val + 50) / 100 ))
     printf "%d.%d\n" $((tenths / 10)) $((tenths % 10))
 }
 
-# Cache Xorg PID across iterations to avoid pgrep every cycle
-CACHED_XORG_PID=""
+# Cumulative OOM-kill counter from /proc/vmstat (pure bash, no awk).
+read_oom_kill() {
+    local k v
+    while read -r k v; do
+        if [ "$k" = "oom_kill" ]; then
+            echo "${v:-0}"
+            return 0
+        fi
+    done < "${FD_PROC_DIR:-/proc}/vmstat" 2>/dev/null
+    echo 0
+}
 
-while true; do
-    NOW=$(ts_epoch)
+# Top-3 processes by RSS as "pid,comm,rss;..." — comm is the last ps column
+# (it may contain spaces, e.g. "Web Content"); separators in it become '_'.
+top3_by_rss() {
+    local pid rss comm out=""
+    while read -r pid rss comm; do
+        comm=${comm//[ |;,]/_}
+        out+="$pid,$comm,$rss;"
+    done < <(ps -eo pid=,rss=,comm= --sort=-rss 2>/dev/null | head -3)
+    echo "$out"
+}
+
+# One sample: roll the segment if due, write one metrics line.
+fast_step() {
+    local now
+    now=$(ts_epoch)
 
     # Segment rollover
     if should_roll_segment "$SEGMENT"; then
         open_segment "$STREAM" "$SEGMENT"
     fi
 
-    # PSI (bash builtin, no subprocesses)
-    PSI_CPU=$(read_pressure /proc/pressure/cpu some)
-    PSI_MEM_SOME=$(read_pressure /proc/pressure/memory some)
-    PSI_MEM_FULL=$(read_pressure /proc/pressure/memory full)
-    PSI_IO=$(read_pressure /proc/pressure/io some)
+    # PSI (bash builtin, no subprocesses besides the command substitution)
+    local psi_cpu psi_mem_some psi_mem_full psi_io
+    psi_cpu=$(read_pressure /proc/pressure/cpu some)
+    psi_mem_some=$(read_pressure /proc/pressure/memory some)
+    psi_mem_full=$(read_pressure /proc/pressure/memory full)
+    psi_io=$(read_pressure /proc/pressure/io some)
 
     # Load (single read, no awk)
-    read -r L1 L5 L15 _ < /proc/loadavg 2>/dev/null || { L1=0; L5=0; L15=0; }
+    local l1 l5 l15
+    read -r l1 l5 l15 _ < /proc/loadavg 2>/dev/null || { l1=0; l5=0; l15=0; }
 
     # Memory (single pass through /proc/meminfo, zero subprocesses)
-    MEM_AVAIL=0; SWAP_FREE=0; SWAP_CACHED=0; CACHED=0; ANON=0; SUNRECLAIM=0
+    local mem_avail=0 swap_total=0 swap_free=0 swap_cached=0 cached=0 anon=0 sunreclaim=0
+    local key val
     while IFS=':' read -r key val; do
-        val="${val%%kB*}"
-        val="${val## }"
+        val=${val//[!0-9]/}
+        val=${val:-0}
         case "$key" in
-            MemAvailable) MEM_AVAIL=$((val / 1024)) ;;
-            SwapFree)     SWAP_FREE=$((val / 1024)) ;;
-            SwapCached)   SWAP_CACHED=$((val / 1024)) ;;
-            Cached)       CACHED=$((val / 1024)) ;;
-            AnonPages)    ANON=$((val / 1024)) ;;
-            SUnreclaim)   SUNRECLAIM=$((val / 1024)) ;;
+            MemAvailable) mem_avail=$((val / 1024)) ;;
+            SwapTotal)    swap_total=$((val / 1024)) ;;
+            SwapFree)     swap_free=$((val / 1024)) ;;
+            SwapCached)   swap_cached=$((val / 1024)) ;;
+            Cached)       cached=$((val / 1024)) ;;
+            AnonPages)    anon=$((val / 1024)) ;;
+            SUnreclaim)   sunreclaim=$((val / 1024)) ;;
         esac
     done < /proc/meminfo 2>/dev/null
 
-    # OOM kills
-    CUR_OOM=$(awk '/^oom_kill/{print $2}' /proc/vmstat 2>/dev/null || echo 0)
-    OOM_DELTA=$((CUR_OOM - LAST_OOM))
-    [ "$OOM_DELTA" -lt 0 ] && OOM_DELTA=0
-    LAST_OOM=$CUR_OOM
+    # OOM kills since the previous sample (LAST_OOM is seeded before the
+    # first iteration, so boot-time kills are not reported as a delta)
+    local cur_oom oom_delta
+    cur_oom=$(read_oom_kill)
+    oom_delta=$((cur_oom - LAST_OOM))
+    [ "$oom_delta" -lt 0 ] && oom_delta=0
+    LAST_OOM=$cur_oom
 
     # Temps
-    CPU_TEMP=$(read_temp "${FD_CPU_HWMON_PATH}/temp1_input")
-    GPU_TEMP=$(read_temp "${FD_AMDGPU_HWMON_PATH}/temp1_input")
-    NVME_TEMP=$(read_temp "${FD_NVME_HWMON_PATH}/temp1_input")
+    local cpu_temp gpu_temp nvme_temp
+    cpu_temp=$(read_temp "${FD_CPU_HWMON_PATH}/temp1_input")
+    gpu_temp=$(read_temp "${FD_AMDGPU_HWMON_PATH}/temp1_input")
+    nvme_temp=$(read_temp "${FD_NVME_HWMON_PATH}/temp1_input")
 
     # Top-3 processes by RSS
-    TOP_PROCS=$(ps -eo pid,comm,rss --no-headers --sort=-rss 2>/dev/null | head -3 | \
-        awk '{printf "%s,%s,%s;", $1,$2,$3}')
+    local top_procs
+    top_procs=$(top3_by_rss)
 
     # Running / blocked counts (single ps call, awk counts both)
-    read -r R_COUNT D_COUNT < <(ps -eo state --no-headers 2>/dev/null | awk '/^R/{r++} /^D/{d++} END{print r+0, d+0}')
-    R_COUNT=${R_COUNT:-0}; D_COUNT=${D_COUNT:-0}
+    local r_count d_count
+    read -r r_count d_count < <(ps -eo state --no-headers 2>/dev/null | awk '/^R/{r++} /^D/{d++} END{print r+0, d+0}')
+    r_count=${r_count:-0}; d_count=${d_count:-0}
 
     # Display server (cached PID to avoid pgrep every cycle)
+    local xorg_pid xorg_info xrss xcpu xetime xorg_up
     if [ -n "$CACHED_XORG_PID" ] && kill -0 "$CACHED_XORG_PID" 2>/dev/null; then
-        XORG_PID="$CACHED_XORG_PID"
+        xorg_pid="$CACHED_XORG_PID"
     else
-        XORG_PID=$(pgrep -x Xorg 2>/dev/null || echo "")
-        CACHED_XORG_PID="$XORG_PID"
+        xorg_pid=$(pgrep -x Xorg 2>/dev/null || echo "")
+        CACHED_XORG_PID="$xorg_pid"
     fi
-    if [ -n "$XORG_PID" ]; then
-        XORG_INFO=$(proc_info "$XORG_PID" "rss,pcpu,etime" 2>/dev/null || echo "0,0,0")
-        read -r xrss xcpu xetime <<< "$XORG_INFO"
-        XORG_UP="1"
+    if [ -n "$xorg_pid" ]; then
+        xorg_info=$(proc_info "$xorg_pid" "rss,pcpu,etime" 2>/dev/null || echo "0 0 0")
+        read -r xrss xcpu xetime <<< "$xorg_info"
+        xorg_up="1"
     else
-        XORG_UP="0"
+        xorg_up="0"
         xrss=0; xcpu=0; xetime="0"
     fi
 
     # Sessions
-    SESSION_COUNT=$(loginctl list-sessions --no-legend 2>/dev/null | wc -l || echo 0)
+    local session_count
+    session_count=$(loginctl list-sessions --no-legend 2>/dev/null | wc -l || echo 0)
 
-    LINE="$NOW|psic=$PSI_CPU|psim=$PSI_MEM_SOME|psimf=$PSI_MEM_FULL|psii=$PSI_IO|"
-    LINE+="l1=$L1|l5=$L5|l15=$L15|"
-    LINE+="mavail=$MEM_AVAIL|swapf=$SWAP_FREE|swapc=$SWAP_CACHED|cache=$CACHED|anon=$ANON|sunrec=$SUNRECLAIM|oomd=$OOM_DELTA|"
-    LINE+="ctemp=$CPU_TEMP|gtemp=$GPU_TEMP|ntemp=$NVME_TEMP|"
-    LINE+="rprocs=$R_COUNT|dprocs=$D_COUNT|"
-    LINE+="xorg=$XORG_UP|xpss=$xrss|xpcpu=$xcpu|xetime=$xetime|nsess=$SESSION_COUNT|"
-    LINE+="top3=$TOP_PROCS"
+    local line
+    line="$now|psic=$psi_cpu|psim=$psi_mem_some|psimf=$psi_mem_full|psii=$psi_io|"
+    line+="l1=$l1|l5=$l5|l15=$l15|"
+    line+="mavail=$mem_avail|swapt=$swap_total|swapf=$swap_free|swapc=$swap_cached|cache=$cached|anon=$anon|sunrec=$sunreclaim|oomd=$oom_delta|"
+    line+="ctemp=$cpu_temp|gtemp=$gpu_temp|ntemp=$nvme_temp|"
+    line+="rprocs=$r_count|dprocs=$d_count|"
+    line+="xorg=$xorg_up|xpss=$xrss|xpcpu=$xcpu|xetime=$xetime|nsess=$session_count|"
+    line+="top3=$top_procs"
 
-    fsync_line "$FD_CURRENT_SEGMENT" "$LINE"
+    fsync_line "$FD_CURRENT_SEGMENT" "$line"
 
     COUNTER=$((COUNTER + 1))
     if [ $((COUNTER % 24)) -eq 0 ]; then
-        cleanup_old_segments "$STREAM" &
-        size_check_and_prune &
+        prune_async "$STREAM"
     fi
+}
 
-    sleep "$INTERVAL" 2>/dev/null || sleep 5
-done
+main() {
+    # fd_resolve_hwmons needs no lock; run after the guard like before
+    flock_instance_guard "$FD_PID_DIR/freeze-diag-$STREAM.lock"
+    # Resolve hwmon paths by chip name (hwmonN numbering varies per boot)
+    fd_resolve_hwmons
+    write_pidfile "$PIDFILE"
+    install_collector_traps "$STREAM" "$PIDFILE"
+
+    open_segment "$STREAM" "$SEGMENT"
+    LAST_OOM=$(read_oom_kill)
+    while true; do
+        fast_step
+        fd_sleep "$INTERVAL"
+    done
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    main "$@"
+fi

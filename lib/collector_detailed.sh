@@ -2,8 +2,9 @@
 # collector_detailed.sh — 60-second full system snapshot
 # Full meminfo, top processes, inotify owners, sockets, disk IO, D-state procs
 # Usage: bash collector_detailed.sh
+# Can also be sourced (tests): the main loop only runs when executed directly.
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/lib_common.sh"
 
 STREAM="detailed"
@@ -11,20 +12,24 @@ PIDFILE="$FD_PID_DIR/freeze-diag-$STREAM.pid"
 INTERVAL="${FD_DETAILED_INTERVAL:-60}"
 SEGMENT="${FD_DETAILED_SEGMENT:-3600}"
 
-# Primary guard: flock (survives orphans)
-flock_instance_guard "$FD_PID_DIR/freeze-diag-$STREAM.lock"
-
-if is_running "$PIDFILE"; then
-    echo "[$(ts_iso)] detailed: already running" >&2
-    exit 0
-fi
-write_pidfile "$PIDFILE"
-trap "cleanup_pidfile '$PIDFILE'; trap_exit_handler '$STREAM'" EXIT TERM INT
-
-open_segment "$STREAM" "$SEGMENT"
 COUNTER=0
 
-while true; do
+# Cumulative per-device I/O counters (real devices only, no loop/ram).
+disk_counters() {
+    awk '$3 !~ /^(loop|ram)/ {print $3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13}' /proc/diskstats 2>/dev/null | head -10
+}
+
+# Tasks in uninterruptible sleep. `ps` right-aligns the PID, so match the
+# state column (first field) instead of anchoring on the line start.
+dstate_procs() {
+    local out
+    out=$(ps -eo state=,pid=,wchan:32=,comm= 2>/dev/null | awk '$1 ~ /^D/' | head -10)
+    echo "${out:-none}"
+}
+
+# One full snapshot.
+detailed_step() {
+    local NOW NOW_ISO
     NOW=$(ts_epoch)
     NOW_ISO=$(ts_iso)
 
@@ -46,7 +51,11 @@ while true; do
         head -5 /proc/buddyinfo 2>/dev/null || echo "N/A"
 
         echo "--- SLABINFO (top 20) ---"
-        sort -t: -k2 -rn /proc/slabinfo 2>/dev/null | head -22 || echo "N/A"
+        if [ -r /proc/slabinfo ]; then
+            sort -t: -k2 -rn /proc/slabinfo 2>/dev/null | head -22
+        else
+            echo "N/A (/proc/slabinfo is root-only)"
+        fi
 
         echo "--- TOP PROCESSES (RSS) ---"
         ps -eo pid,ppid,state,rss,vsz,pcpu,pmem,etime,comm --no-headers --sort=-rss 2>/dev/null | head -30
@@ -66,15 +75,16 @@ while true; do
         echo "--- SOCKETS ---"
         ss -s 2>/dev/null || echo "N/A"
 
-        echo "--- DISK IO ---"
-        { echo "Device r/s w/s rkB/s wkB/s rrqm/s wrqm/s avgrq-sz avgqu-sz await svctm %util"
-          awk '/[0-9]/{print $1,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13}' /proc/diskstats 2>/dev/null | head -10; } || echo "N/A"
+        echo "--- DISK IO (cumulative counters since boot, not rates) ---"
+        echo "Device reads_done reads_merged sectors_read ms_reading writes_done writes_merged sectors_written ms_writing ios_in_progress ms_io"
+        disk_counters
 
         echo "--- DISK USAGE ---"
         df -h / /home 2>/dev/null || echo "N/A"
 
         echo "--- D-STATE PROCESSES ---"
-        ps -eo pid,state,wchan:32,comm --no-headers 2>/dev/null | grep '^[0-9]* D' | head -10 || echo "none"
+        echo "state pid wchan comm"
+        dstate_procs
 
         echo "--- CPU INFO ---"
         grep -E '^cpu MHz|^model name|^processor' /proc/cpuinfo 2>/dev/null | head -3 || echo "N/A"
@@ -108,9 +118,22 @@ while true; do
 
     COUNTER=$((COUNTER + 1))
     if [ $((COUNTER % 5)) -eq 0 ]; then
-        cleanup_old_segments "$STREAM" &
-        size_check_and_prune &
+        prune_async "$STREAM"
     fi
+}
 
-    sleep "$INTERVAL" 2>/dev/null || sleep 60
-done
+main() {
+    flock_instance_guard "$FD_PID_DIR/freeze-diag-$STREAM.lock"
+    write_pidfile "$PIDFILE"
+    install_collector_traps "$STREAM" "$PIDFILE"
+
+    open_segment "$STREAM" "$SEGMENT"
+    while true; do
+        detailed_step
+        fd_sleep "$INTERVAL"
+    done
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    main "$@"
+fi

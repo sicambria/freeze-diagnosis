@@ -17,13 +17,21 @@ if [ -z "${FD_LOGS:-}" ]; then
     [ -f "$_cfg" ] && source "$_cfg"
 fi
 
+# Fixed C locale: EPOCHREALTIME and printf use the locale's decimal separator
+# (hu_HU would write 1796564764,709245) and string comparisons in collectors
+# must be locale-independent.
+export LC_ALL=C
+
+# NOTE: collectors deliberately do not use `set -e`: a transient sysfs/proc
+# read failure must never stop a recorder. Libraries never set shell options.
+
 # ---- Timestamp helpers (bash builtins when possible) ----
 # printf '%(fmt)T' requires bash 4.2+; EPOCHREALTIME requires bash 5.0+
 ts_epoch()   { printf '%(%s)T' -1; }
 ts_iso()     { printf '%(%Y-%m-%dT%H:%M:%S%z)T' -1; }
 ts_dt()      { printf '%(%Y%m%d_%H%M%S)T' -1; }
 if [ "${BASH_VERSINFO:-0}" -ge 5 ] 2>/dev/null; then
-    ts_epochns() { echo "$EPOCHREALTIME"; }
+    ts_epochns() { echo "${EPOCHREALTIME/,/.}"; }
 else
     ts_epochns() { date +%s.%N; }
 fi
@@ -49,14 +57,14 @@ fsync_line() {
 # the whole filesystem); falls back for old coreutils.
 sync_file() {
     local file="$1"
-    sync -d -- "$file" 2>/dev/null || sync -f -- "$(dirname "$file")" 2>/dev/null || true
+    sync -d -- "$file" 200>&- 2>/dev/null || sync -f -- "$(dirname "$file")" 200>&- 2>/dev/null || true
 }
 
 # ---- Durable heartbeat (strongest guarantee) ----
 # Uses dd with oflag=append,dsync — one syscall that writes and syncs
 durable_line() {
     local file="$1" line="$2"
-    printf '%s\n' "$line" | dd of="$file" oflag=append,dsync conv=notrunc status=none 2>/dev/null
+    printf '%s\n' "$line" | dd of="$file" oflag=append,dsync conv=notrunc status=none 200>&- 2>/dev/null
 }
 
 # ---- Open segment file for a stream ----
@@ -71,11 +79,18 @@ open_segment() {
     local now ts_path
     now=$(ts_epoch)
     local boundary=$(( (now / interval) * interval ))
-    ts_path=$(date -d "@$boundary" +%Y%m%d_%H%M%S 2>/dev/null || date -d "@$boundary" '+%Y%m%d_%H%M%S')
+    # Segment names are UTC (<stream>_YYYYMMDD_HHMMSS.log): local time repeats
+    # an hour at the DST fall-back and the second pass would append to the
+    # first pass's file with timestamps going backwards.
+    TZ=UTC printf -v ts_path '%(%Y%m%d_%H%M%S)T' "$boundary"
     FD_CURRENT_SEGMENT="$FD_LOGS/${stream}_${ts_path}.log"
     FD_SEGMENT_OPENED_AT=$boundary
-    mkdir -p "$(dirname "$FD_CURRENT_SEGMENT")" 2>/dev/null
-    touch "$FD_CURRENT_SEGMENT" 2>/dev/null
+    mkdir -p "$FD_LOGS" 2>/dev/null
+    if [ ! -e "$FD_CURRENT_SEGMENT" ]; then
+        touch "$FD_CURRENT_SEGMENT" 2>/dev/null
+        # Make the new directory entry durable, not just file contents
+        sync -f -- "$FD_LOGS" 2>/dev/null || true
+    fi
 }
 
 # Check if we should roll to a new segment
@@ -100,12 +115,21 @@ cleanup_old_segments() {
 # ---- Global size check and prune ----
 SIZE_PRUNE_LOCK="$FD_PID_DIR/freeze-diag-prune.lock"
 
+# Run retention + size pruning in the background, detached from the
+# collector's instance lock (fd 200) so a lingering prune job can never keep
+# a dead collector's lock held and block its restart.
+# prune_async <stream>
+prune_async() {
+    local stream="$1"
+    ( cleanup_old_segments "$stream"; size_check_and_prune ) 200>&- &
+}
+
 size_check_and_prune() {
     local max_mb="${1:-$FD_MAX_DISK_MB}"
     local total_kb target_kb
     # Mutex: only one prune at a time
-    exec 200>"$SIZE_PRUNE_LOCK" 2>/dev/null || return 0
-    if ! flock -n 200 2>/dev/null; then
+    { exec 201>"$SIZE_PRUNE_LOCK"; } 2>/dev/null || return 0
+    if ! flock -n 201 2>/dev/null; then
         return 0
     fi
 
@@ -133,20 +157,24 @@ find_target_pids() {
 }
 
 # ---- Per-process fd, inotify, DRI stats (single ls -l call) ----
+# Prints "fds inotify dri", or "NA NA NA" when /proc/<pid>/fd is unreadable
+# (other users' processes) so "no access" is not mistaken for "0 fds".
 proc_fd_stats() {
-    local pid="$1"
+    local pid="$1" proc="${FD_PROC_DIR:-/proc}"
     local fds=0 inotify=0 dri=0
     local line
+    { [ -r "$proc/$pid/fd" ] && [ -x "$proc/$pid/fd" ]; } || { echo "NA NA NA"; return 0; }
     while IFS= read -r line; do
-        ((fds++))
+        # Only symlink entries are fds; skips the "total N" header
+        [[ "$line" == l* ]] || continue
+        fds=$((fds + 1))
         case "$line" in
-            *anon_inode:inotify*) ((inotify++)) ;;
-            */dri/*) ((dri++)) ;;
+            *anon_inode:inotify*) inotify=$((inotify + 1)) ;;
+            */dri/*) dri=$((dri + 1)) ;;
         esac
-    done < <(ls -l "/proc/$pid/fd" 2>/dev/null)
+    done < <(ls -l "$proc/$pid/fd" 2>/dev/null)
     echo "$fds $inotify $dri"
 }
-
 
 
 # ---- Per-process info ----
@@ -177,6 +205,21 @@ resolve_hwmon() {
     return 1
 }
 
+# hwmon directory belonging to a given DRM card device (same GPU as the
+# busy%/VRAM files). Systems with an iGPU plus a dGPU have two "amdgpu"
+# hwmon chips; resolving by name alone can pick the wrong one.
+# card_hwmon <card_device_path>  ->  hwmon dir (or empty, rc 1)
+card_hwmon() {
+    local card="$1" h
+    [ -n "$card" ] || return 1
+    for h in "$card"/hwmon/hwmon*; do
+        [ -r "$h/temp1_input" ] || continue
+        echo "$h"
+        return 0
+    done
+    return 1
+}
+
 # Resolve the three configured hwmon paths if they are "auto" or stale.
 # Call once at collector startup, after sourcing diag.conf.
 fd_resolve_hwmons() {
@@ -184,7 +227,9 @@ fd_resolve_hwmons() {
         FD_CPU_HWMON_PATH=$(resolve_hwmon "${FD_CPU_HWMON_NAME:-k10temp}") || FD_CPU_HWMON_PATH=""
     fi
     if [ "${FD_AMDGPU_HWMON_PATH:-auto}" = "auto" ] || [ ! -r "${FD_AMDGPU_HWMON_PATH}/temp1_input" ]; then
-        FD_AMDGPU_HWMON_PATH=$(resolve_hwmon "${FD_AMDGPU_HWMON_NAME:-amdgpu}") || FD_AMDGPU_HWMON_PATH=""
+        FD_AMDGPU_HWMON_PATH=$(card_hwmon "${FD_AMDGPU_CARD_PATH:-}") \
+            || FD_AMDGPU_HWMON_PATH=$(resolve_hwmon "${FD_AMDGPU_HWMON_NAME:-amdgpu}") \
+            || FD_AMDGPU_HWMON_PATH=""
     fi
     if [ "${FD_NVME_HWMON_PATH:-auto}" = "auto" ] || [ ! -r "${FD_NVME_HWMON_PATH}/temp1_input" ]; then
         FD_NVME_HWMON_PATH=$(resolve_hwmon "${FD_NVME_HWMON_NAME:-nvme}") || FD_NVME_HWMON_PATH=""
@@ -193,12 +238,23 @@ fd_resolve_hwmons() {
 }
 
 # ---- is_running check via PID file ----
+# is_running <pidfile> [cmdline-substring]
+# With the optional second argument the process must also have that string in
+# its command line, so a recycled PID (an unrelated process that inherited the
+# number of a SIGKILLed collector) is not mistaken for the collector.
 is_running() {
-    local pidfile="$1"
+    local pidfile="$1" match="${2:-}"
     [ -f "$pidfile" ] || return 1
     local pid
     pid=$(cat "$pidfile" 2>/dev/null)
-    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+    kill -0 "$pid" 2>/dev/null || return 1
+    if [ -n "$match" ]; then
+        local cmd
+        cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null) || return 1
+        [[ "$cmd" == *"$match"* ]] || return 1
+    fi
+    return 0
 }
 
 # ---- Write PID file ----
@@ -214,10 +270,65 @@ cleanup_pidfile() {
 }
 
 # ---- Trap helper: log exit reason ----
+# trap_exit_handler <stream> [exit_code]
+# The exit code must be captured by the caller before any other command runs
+# (cleanup_pidfile's rm would otherwise reset $? to 0). Falls back to $?.
 trap_exit_handler() {
-    local exit_code=$?
-    local stream="$1"
+    local rc=$?
+    local stream="$1" exit_code="${2:-$rc}"
     echo "[$(ts_iso)] $stream collector exiting (code=$exit_code)" >> "$FD_LOGS/diag_events.log" 2>/dev/null
+}
+
+# ---- Collector signal handling ----
+# install_collector_traps <stream> <pidfile> [extra_cleanup_function]
+# EXIT: remove pidfile, log the real exit code, run the optional extra
+# cleanup. TERM/INT: exit (143/130) so the EXIT trap runs and the collector
+# actually stops (a trap that merely runs a handler resumes the loop).
+FD_SLEEP_PID=""
+_fd_exit_trap() {
+    local rc=$?
+    local stream="$1" pidfile="$2" extra="${3:-}"
+    trap '' TERM INT
+    [ -n "$FD_SLEEP_PID" ] && kill "$FD_SLEEP_PID" 2>/dev/null
+    cleanup_pidfile "$pidfile"
+    trap_exit_handler "$stream" "$rc"
+    [ -n "$extra" ] && "$extra"
+    return 0
+}
+install_collector_traps() {
+    local stream="$1" pidfile="$2" extra="${3:-}"
+    trap "_fd_exit_trap '$stream' '$pidfile' '$extra'" EXIT
+    trap 'exit 143' TERM
+    trap 'exit 130' INT
+}
+
+# Interruptible sleep: a plain `sleep N` in the foreground defers TERM/INT
+# traps until it finishes (up to 60 s for the detailed collector). Waiting
+# on a background sleep lets the trap run immediately. fd 200 is closed so
+# the sleeper can never hold the instance lock.
+fd_sleep() {
+    sleep "${1:-1}" 200>&- 2>/dev/null &
+    FD_SLEEP_PID=$!
+    wait "$FD_SLEEP_PID" 2>/dev/null || true
+    FD_SLEEP_PID=""
+}
+
+# ---- Runtime directory (pid + lock files) ----
+# Must be a private directory owned by the current user: pid/lock files in a
+# world-writable /tmp can be pre-created or replaced by other local users.
+# ensure_runtime_dir <dir>  -> 0 ok, 1 refused
+ensure_runtime_dir() {
+    local d="$1"
+    [ -n "$d" ] || return 1
+    if [ ! -d "$d" ]; then
+        mkdir -p -m 700 -- "$d" 2>/dev/null || return 1
+    fi
+    if [ -L "$d" ] || [ ! -d "$d" ] || [ ! -O "$d" ]; then
+        echo "freeze-diag: runtime dir '$d' is not owned by the current user, refusing" >&2
+        return 1
+    fi
+    chmod 700 -- "$d" 2>/dev/null || true
+    return 0
 }
 
 # ---- Flock-based instance guard ----
@@ -226,14 +337,15 @@ trap_exit_handler() {
 # Must be called at the very start of the script, before any background work.
 flock_instance_guard() {
     local lockfile="$1"
-    mkdir -p "$(dirname "$lockfile")" 2>/dev/null
+    ensure_runtime_dir "$(dirname "$lockfile")" || exit 1
     # Open/create lock file and acquire exclusive non-blocking lock
-    exec 200>"$lockfile"
+    exec 200>"$lockfile" || exit 1
     if ! flock -n 200 2>/dev/null; then
         # Another instance holds the lock
         exit 0
     fi
-    # Lock acquired. FD 200 remains open for the process lifetime.
+    # Lock acquired. FD 200 remains open for the process lifetime. Children
+    # must close it (200>&-) or a killed collector's lock outlives it.
     # When the process exits (any signal, including SIGKILL), the FD is
     # automatically closed by the kernel and the lock is released.
 }
@@ -247,10 +359,12 @@ generate_session_id() {
 }
 
 # ---- Extract boot_id from session_id ----
-# Handles:  "boot_id_epoch" -> "boot_id"   and   "boot_id" -> "boot_id"
+# Strips one trailing "_<digits>" epoch suffix:
+#   "<boot_id>_<epoch>" -> "<boot_id>"; anything without the suffix is
+#   returned unchanged. Deliberately generic (not tied to a boot_id format).
 session_id_to_boot() {
     local sid="$1"
-    if [[ "$sid" =~ ^([a-f0-9-]+_[a-f0-9-]+)_[0-9]+$ ]] || [[ "$sid" =~ ^([a-f0-9-]+)_[0-9]+$ ]]; then
+    if [[ "$sid" =~ ^(.+)_[0-9]+$ ]]; then
         echo "${BASH_REMATCH[1]}"
     else
         echo "$sid"
@@ -281,6 +395,19 @@ find_session_file() {
     return 1
 }
 
+# ---- Atomic durable file write (content on stdin) ----
+# Writes a temp file next to <dest>, fdatasyncs it, renames over <dest> and
+# syncs the directory: readers never see a truncated file and a freeze right
+# after the call cannot lose the marker.
+atomic_write_file() {
+    local dest="$1" tmp
+    tmp="${dest}.tmp.$$"
+    cat > "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
+    sync_file "$tmp"
+    mv -f -- "$tmp" "$dest" || { rm -f "$tmp"; return 1; }
+    sync -f -- "$(dirname "$dest")" 2>/dev/null || true
+}
+
 # ---- Session marker ----
 # Usage: write_session_marker <status> [session_id]
 # If session_id is provided, writes to ${session_id}.session and creates
@@ -296,7 +423,7 @@ write_session_marker() {
     if [ -n "$session_id" ]; then
         local started_at
         started_at=$(ts_iso)
-        cat > "$FD_LOGS/sessions/${session_id}.session" <<SESSIONEOF
+        atomic_write_file "$FD_LOGS/sessions/${session_id}.session" <<SESSIONEOF
 {
   "boot_id": "$boot_id",
   "session_id": "$session_id",
@@ -309,7 +436,7 @@ SESSIONEOF
         ln -sf "${session_id}.session" "$FD_LOGS/sessions/${boot_id}.session" 2>/dev/null || true
     else
         # Legacy: write directly to ${boot_id}.session
-        cat > "$FD_LOGS/sessions/${boot_id}.session" <<SESSIONEOF
+        atomic_write_file "$FD_LOGS/sessions/${boot_id}.session" <<SESSIONEOF
 {
   "boot_id": "$boot_id",
   "started_at": "$(ts_iso)",
@@ -367,7 +494,7 @@ mark_session_crashed() {
     local boot_id
     boot_id=$(grep -o '"boot_id": *"[^"]*"' "$f" 2>/dev/null | head -1 | cut -d'"' -f4 || echo "unknown")
 
-    cat > "$f" <<SESSIONEOF
+    atomic_write_file "$f" <<SESSIONEOF
 {
   "boot_id": "$boot_id",
   "session_id": "$id",

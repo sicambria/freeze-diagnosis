@@ -42,8 +42,8 @@ test_ts_epochns() {
     source "$FD_LIB/lib_common.sh"
     local val; val=$(ts_epochns)
     assert_not_empty "$val" "epochns should not be empty" || { test_end; return 1; }
-    [[ "$val" =~ \. || "$val" =~ , ]] \
-        || assert_eq "decimal-separator" "$val" "epochns should contain . or ,"
+    [[ "$val" =~ ^[0-9]+\.[0-9]+$ ]] \
+        || assert_eq "decimal-point" "$val" "epochns must use a decimal point, never a comma"
     test_end
 }
 
@@ -61,7 +61,7 @@ test_fsync_line_success() {
     local __FD_LOGS="$FD_LOGS"
     source "$FD_LIB/lib_common.sh"
     local f="$FD_LOGS/test_fsync.log"
-    fsync_line "$f" "hello world" || true
+    fsync_line "$f" "hello world"
     local rc=$?
     assert_eq 0 $rc "fsync_line should succeed" || { test_end; return 1; }
     assert_file_exists "$f" "fsync log should exist" || { test_end; return 1; }
@@ -86,7 +86,7 @@ test_sync_file() {
     source "$FD_LIB/lib_common.sh"
     local f="$FD_LOGS/test_sync.log"
     echo "data" > "$f"
-    sync_file "$f" || true
+    sync_file "$f"
     local rc=$?
     assert_eq 0 $rc "sync_file should not crash"
     test_end
@@ -96,7 +96,7 @@ test_sync_file_missing() {
     test_start "sync_file handles missing file gracefully"
     local __FD_LOGS="$FD_LOGS"
     source "$FD_LIB/lib_common.sh"
-    sync_file "/nonexistent/path/file.log" || true
+    sync_file "/nonexistent/path/file.log"
     local rc=$?
     assert_eq 0 $rc "sync_file should return 0 even on missing file"
     test_end
@@ -107,7 +107,7 @@ test_durable_line() {
     local __FD_LOGS="$FD_LOGS"
     source "$FD_LIB/lib_common.sh"
     local f="$FD_LOGS/test_durable.log"
-    durable_line "$f" "durable test" || true
+    durable_line "$f" "durable test"
     local rc=$?
     assert_eq 0 $rc "durable_line should not crash" || { test_end; return 1; }
     assert_file_exists "$f" "durable log should exist"
@@ -120,7 +120,7 @@ test_open_segment() {
     source "$FD_LIB/lib_common.sh"
     local segname; segname=$(basename "$FD_CURRENT_SEGMENT" .log 2>/dev/null)
     assert_eq "" "$segname" "initial segment should be empty" || { test_end; return 1; }
-    open_segment "teststream" 600 || true
+    open_segment "teststream" 600
     local rc=$?
     assert_eq 0 $rc "open_segment should succeed" || { test_end; return 1; }
     assert_not_empty "$FD_CURRENT_SEGMENT" "FD_CURRENT_SEGMENT should be set" || { test_end; return 1; }
@@ -180,7 +180,7 @@ test_cleanup_old_segments() {
     touch -t 200001010000 "$old_file"
     assert_file_exists "$old_file" || { test_end; return 1; }
     assert_file_exists "$new_file" || { test_end; return 1; }
-    cleanup_old_segments "stream" 0 || true
+    cleanup_old_segments "stream" 0
     local rc=$?
     assert_eq 0 $rc "cleanup should not crash" || { test_end; return 1; }
     if [ -f "$old_file" ]; then
@@ -195,7 +195,7 @@ test_cleanup_old_segments_wildcard() {
     source "$FD_LIB/lib_common.sh"
     local f="$FD_LOGS/xyz_20000101_000000.log"
     touch "$f" && touch -t 200001010000 "$f"
-    cleanup_old_segments "*" 0 || true
+    cleanup_old_segments "*" 0
     local rc=$?
     assert_eq 0 $rc "cleanup with wildcard should not crash"
     test_end
@@ -206,7 +206,7 @@ test_size_check_and_prune() {
     local __FD_LOGS="$FD_LOGS"
     source "$FD_LIB/lib_common.sh"
     touch "$FD_LOGS/s1_20200101_000000.log" "$FD_LOGS/s2_20200102_000000.log"
-    size_check_and_prune 0 || true
+    size_check_and_prune 0
     local rc=$?
     assert_eq 0 $rc "size_check_and_prune should succeed"
     test_end
@@ -217,7 +217,7 @@ test_size_check_and_prune_noop() {
     local __FD_LOGS="$FD_LOGS"
     source "$FD_LIB/lib_common.sh"
     touch "$FD_LOGS/s1_20200101_000000.log"
-    size_check_and_prune 5000 || true
+    size_check_and_prune 5000
     local rc=$?
     assert_eq 0 $rc "noop when under limit" || { test_end; return 1; }
     assert_file_exists "$FD_LOGS/s1_20200101_000000.log"
@@ -321,7 +321,7 @@ test_fd_resolve_hwmons_auto() {
     local __FD_LOGS="$FD_LOGS"
     source "$FD_LIB/lib_common.sh"
     FD_CPU_HWMON_PATH="auto"; FD_AMDGPU_HWMON_PATH="auto"; FD_NVME_HWMON_PATH="auto"
-    fd_resolve_hwmons || true
+    fd_resolve_hwmons
     local rc=$?
     assert_eq 0 $rc "fd_resolve_hwmons should not crash"
     test_end
@@ -334,7 +334,7 @@ test_fd_resolve_hwmons_manual_stale() {
     FD_CPU_HWMON_PATH="/sys/class/hwmon/hwmon99"
     FD_AMDGPU_HWMON_PATH="/sys/class/hwmon/hwmon99"
     FD_NVME_HWMON_PATH="/sys/class/hwmon/hwmon99"
-    fd_resolve_hwmons || true
+    fd_resolve_hwmons
     local rc=$?
     assert_eq 0 $rc "stale paths should not cause crash"
     test_end
@@ -347,7 +347,7 @@ test_fd_resolve_hwmons_manual_valid() {
     local valid_dir="$FD_LOGS/mock_hwmon"
     mkdir -p "$valid_dir" && echo "42" > "$valid_dir/temp1_input"
     FD_CPU_HWMON_PATH="$valid_dir"; FD_AMDGPU_HWMON_PATH="$valid_dir"; FD_NVME_HWMON_PATH="$valid_dir"
-    fd_resolve_hwmons || true
+    fd_resolve_hwmons
     local rc=$?
     assert_eq 0 $rc "should keep valid paths" || { test_end; return 1; }
     assert_eq "$valid_dir" "$FD_CPU_HWMON_PATH" "CPU path should be preserved as valid"
@@ -416,7 +416,7 @@ test_cleanup_pidfile_missing() {
     test_start "cleanup_pidfile noops on missing file"
     local __FD_LOGS="$FD_LOGS"
     source "$FD_LIB/lib_common.sh"
-    cleanup_pidfile "$FD_PID_DIR/nonexistent.pid" || true
+    cleanup_pidfile "$FD_PID_DIR/nonexistent.pid"
     local rc=$?
     assert_eq 0 $rc "cleanup_pidfile should not crash on missing"
     test_end
@@ -426,7 +426,7 @@ test_trap_exit_handler() {
     test_start "trap_exit_handler logs exit"
     local __FD_LOGS="$FD_LOGS"
     source "$FD_LIB/lib_common.sh"
-    trap_exit_handler "test" || true
+    trap_exit_handler "test"
     local rc=$?
     assert_eq 0 $rc "trap handler should not crash" || { test_end; return 1; }
     assert_file_exists "$FD_LOGS/diag_events.log" "events log should exist" || { test_end; return 1; }
@@ -743,7 +743,7 @@ test_notify_user() {
     test_start "notify_user does not crash"
     local __FD_LOGS="$FD_LOGS"
     source "$FD_LIB/lib_common.sh"
-    notify_user "test title" "test body" "critical" || true
+    notify_user "test title" "test body" "critical"
     local rc=$?
     assert_eq 0 $rc "notify_user should not crash"
     test_end
@@ -864,7 +864,7 @@ test_size_check_and_prune_lock_contention() {
     sleep 0.2
 
     local rc
-    size_check_and_prune 0 || true; rc=$?
+    size_check_and_prune 0; rc=$?
     assert_eq 0 $rc "should return 0 when lock is contended" || { test_end; return 1; }
 
     wait "$bg_pid" 2>/dev/null || true
@@ -921,7 +921,7 @@ test_notify_user_no_notifysend() {
         builtin command "$@"
     }
 
-    notify_user "test title" "test body" "critical" || true
+    notify_user "test title" "test body" "critical"
     local rc=$?
     assert_eq 0 $rc "notify_user should not crash without notify-send"
     test_end
@@ -944,27 +944,27 @@ test_trap_exit_handler_nonzero() {
 
 # ── flock_instance_guard: lock directory creation fails ──
 test_flock_instance_guard_dir_fail() {
-    test_start "flock_instance_guard handles lock dir creation failure"
+    test_start "flock_instance_guard refuses unusable runtime dir"
     local __FD_LOGS="$FD_LOGS"
     source "$FD_LIB/lib_common.sh"
 
     local lockfile="$FD_PID_DIR/blocker/test_flock.lock"
     touch "$FD_PID_DIR/blocker"
 
-    ( flock_instance_guard "$lockfile" 2>/dev/null ) || true
+    ( flock_instance_guard "$lockfile" 2>/dev/null )
     local rc=$?
-    assert_eq 0 $rc "should not crash when lock dir can't be created"
+    assert_eq 1 $rc "must refuse (exit 1) when the runtime dir cannot be created"
     test_end
 }
 
 # ── proc_fd_stats: unreadable proc dir (bad pid) ──
 test_proc_fd_stats_bad_pid() {
-    test_start "proc_fd_stats returns 0 0 0 for bad pid"
+    test_start "proc_fd_stats returns NA NA NA for unreadable pid"
     local __FD_LOGS="$FD_LOGS"
     source "$FD_LIB/lib_common.sh"
 
     local stats; stats=$(proc_fd_stats 99999999)
-    assert_eq "0 0 0" "$stats" "bad pid should return 0 0 0" || return 1
+    assert_eq "NA NA NA" "$stats" "unreadable fd dir must not look like zero fds" || return 1
     test_end
 }
 
@@ -981,23 +981,10 @@ test_proc_fd_stats_with_inotify_dri() {
     ln -sf "anon_inode:[eventpoll]" "$mock_dir/1"
     ln -sf "anon_inode:inotify" "$mock_dir/2"
     ln -sf "/dev/dri/renderD128" "$mock_dir/3"
-
-    proc_fd_stats() {
-        local pid="$1"
-        local fds=0 inotify=0 dri=0
-        local line
-        while IFS= read -r line; do
-            ((fds++))
-            case "$line" in
-                *anon_inode:inotify*) ((inotify++)) ;;
-                */dri/*) ((dri++)) ;;
-            esac
-        done < <(ls -l "/proc/$pid/fd" 2>/dev/null || printf 'lrwx------ 1 root root 64 00:00 0 -> socket:[1234]\nlrwx------ 1 root root 64 00:00 1 -> anon_inode:[eventpoll]\nlrwx------ 1 root root 64 00:00 2 -> anon_inode:inotify\nlrwx------ 1 root root 64 00:00 3 -> /dev/dri/renderD128\n')
-        echo "$fds $inotify $dri"
-    }
+    FD_PROC_DIR="$TEST_DIR/proc"
 
     local stats; stats=$(proc_fd_stats "$pid")
-    assert_eq "4 1 1" "$stats" "should count 4 fds, 1 inotify, 1 dri" || return 1
+    assert_eq "4 1 1" "$stats" "should count 4 fds (no 'total' header), 1 inotify, 1 dri" || return 1
     test_end
 }
 
@@ -1016,7 +1003,7 @@ test_write_session_marker_symlink_fail() {
         command ln "$@"
     }
 
-    write_session_marker "running" "$sid" || true
+    write_session_marker "running" "$sid"
     local rc=$?
     assert_eq 0 $rc "should not crash on ln -sf failure" || { test_end; return 1; }
     assert_file_exists "$FD_LOGS/sessions/${sid}.session" "session file should still be written" || return 1
@@ -1031,7 +1018,7 @@ test_cleanup_old_segments_zero_retention() {
 
     local f="$FD_LOGS/stream_20200101_000000.log"
     touch "$f"
-    cleanup_old_segments "stream" 0 || true
+    cleanup_old_segments "stream" 0
     local rc=$?
     assert_eq 0 $rc "cleanup should not crash with zero retention"
     test_end
@@ -1045,7 +1032,7 @@ test_cleanup_old_segments_negative_retention() {
 
     local f="$FD_LOGS/stream_20200101_000000.log"
     touch "$f"
-    cleanup_old_segments "stream" -1 || true
+    cleanup_old_segments "stream" -1
     local rc=$?
     assert_eq 0 $rc "cleanup should not crash with negative retention"
     test_end
@@ -1065,4 +1052,305 @@ test_find_session_file_boot_no_match() {
     test_end
 }
 
-run_tests "$0"
+# ═══════════════════════════════════════════════════════════════════
+# Review fixes: signals, locking, locale, UTC segments, runtime dir
+# ═══════════════════════════════════════════════════════════════════
+
+test_ts_epochns_never_uses_decimal_comma() {
+    test_start "ts_epochns never emits a decimal comma (comma-locale env)"
+    local __FD_LOGS="$FD_LOGS"
+    # Even when the caller's environment asks for a comma locale, the
+    # library pins LC_ALL=C when it is sourced.
+    local out
+    out=$(LC_ALL=hu_HU.UTF-8 LC_NUMERIC=hu_HU.UTF-8 bash -c 'source "$1"; ts_epochns' _ "$FD_LIB/lib_common.sh")
+    [[ "$out" =~ ^[0-9]+\.[0-9]+$ ]] || assert_eq "dot-decimal" "$out" "epochns format"
+    test_end
+}
+
+test_open_segment_name_is_utc() {
+    test_start "open_segment names segments in UTC regardless of TZ"
+    local __FD_LOGS="$FD_LOGS"
+    source "$FD_LIB/lib_common.sh"
+    local rc=0
+    TZ="Pacific/Auckland" open_segment "utc" 600
+    local boundary=$FD_SEGMENT_OPENED_AT
+    local expect; expect=$(date -u -d "@$boundary" +%Y%m%d_%H%M%S)
+    assert_eq "$FD_LOGS/utc_${expect}.log" "$FD_CURRENT_SEGMENT" "segment name must be the UTC boundary" || rc=1
+    assert_eq 0 $((boundary % 600)) "boundary aligned to interval" || rc=1
+    [ "$rc" -eq 0 ]
+    test_end
+}
+
+test_open_segment_does_not_truncate_existing() {
+    test_start "open_segment keeps the content of an existing segment"
+    local __FD_LOGS="$FD_LOGS"
+    source "$FD_LIB/lib_common.sh"
+    open_segment "keep" 600
+    echo "line" >> "$FD_CURRENT_SEGMENT"
+    local first="$FD_CURRENT_SEGMENT"
+    open_segment "keep" 600
+    assert_eq "$first" "$FD_CURRENT_SEGMENT" "same boundary, same file" || { test_end; return 1; }
+    assert_eq "line" "$(cat "$first")" "content preserved"
+    test_end
+}
+
+test_session_id_to_boot_generic() {
+    test_start "session_id_to_boot strips only a trailing _<digits> suffix"
+    local __FD_LOGS="$FD_LOGS"
+    source "$FD_LIB/lib_common.sh"
+    local rc=0
+    assert_eq "deadbeef_boot_id" "$(session_id_to_boot deadbeef_boot_id_987654321)" "underscored boot id" || rc=1
+    assert_eq "0123-4567-89ab" "$(session_id_to_boot 0123-4567-89ab_1700000000)" "uuid style" || rc=1
+    assert_eq "ABC_def" "$(session_id_to_boot ABC_def_12)" "non-hex chars" || rc=1
+    assert_eq "ABC_def" "$(session_id_to_boot ABC_def)" "no digit suffix: unchanged" || rc=1
+    [ "$rc" -eq 0 ]
+    test_end
+}
+
+test_is_running_pid_reuse_check() {
+    test_start "is_running with a name match rejects an unrelated live pid"
+    local __FD_LOGS="$FD_LOGS"
+    source "$FD_LIB/lib_common.sh"
+    local pf="$FD_PID_DIR/reuse.pid" rc=0
+    echo "$$" > "$pf"
+    is_running "$pf" || rc=1                              # plain: alive
+    is_running "$pf" "no-such-collector-name-xyz" && rc=1 # cmdline mismatch
+    # matching cmdline (this test shell is a bash running this file)
+    is_running "$pf" "bash" || rc=1
+    echo "not-a-number" > "$pf"
+    is_running "$pf" && rc=1
+    [ "$rc" -eq 0 ]
+    test_end
+}
+
+test_trap_exit_handler_explicit_code() {
+    test_start "trap_exit_handler logs the explicit exit code argument"
+    local __FD_LOGS="$FD_LOGS"
+    source "$FD_LIB/lib_common.sh"
+    true
+    trap_exit_handler "stream" 143
+    assert_contains "$(cat "$FD_LOGS/diag_events.log")" "stream collector exiting (code=143)" "explicit code"
+    test_end
+}
+
+test_ensure_runtime_dir() {
+    test_start "ensure_runtime_dir creates 0700 dir, refuses foreign/symlink"
+    local __FD_LOGS="$FD_LOGS"
+    source "$FD_LIB/lib_common.sh"
+    local rc=0 d="$TEST_DIR/newrun"
+    ensure_runtime_dir "$d" || rc=1
+    assert_eq "700" "$(stat -c %a "$d")" "mode 0700" || rc=1
+    ensure_runtime_dir "$d" || rc=1                       # idempotent
+    # Directory owned by someone else (root-owned /) is refused
+    ensure_runtime_dir "/" 2>/dev/null && rc=1
+    # Symlink is refused
+    ln -s "$d" "$TEST_DIR/linkrun"
+    ensure_runtime_dir "$TEST_DIR/linkrun" 2>/dev/null && rc=1
+    ensure_runtime_dir "" && rc=1
+    [ "$rc" -eq 0 ]
+    test_end
+}
+
+test_flock_guard_creates_private_dir() {
+    test_start "flock_instance_guard creates the runtime dir 0700"
+    local __FD_LOGS="$FD_LOGS"
+    source "$FD_LIB/lib_common.sh"
+    local d="$TEST_DIR/guarddir"
+    ( flock_instance_guard "$d/x.lock" )
+    local rc=$?
+    assert_eq 0 $rc "guard ok" || { test_end; return 1; }
+    assert_eq "700" "$(stat -c %a "$d")" "mode 0700"
+    test_end
+}
+
+test_flock_guard_second_instance_exits_while_first_runs() {
+    test_start "flock_instance_guard: 2nd instance exits 0 and does not run"
+    local __FD_LOGS="$FD_LOGS"
+    local lock="$FD_PID_DIR/inst.lock" marker="$TEST_DIR/second_ran"
+    bash -c 'source "$1"; flock_instance_guard "$2"; sleep 3' _ "$FD_LIB/lib_common.sh" "$lock" &
+    local first=$!
+    sleep 0.5
+    bash -c 'source "$1"; flock_instance_guard "$2"; touch "$3"' _ "$FD_LIB/lib_common.sh" "$lock" "$marker"
+    local rc=$?
+    kill "$first" 2>/dev/null; wait "$first" 2>/dev/null
+    assert_eq 0 $rc "second instance exits 0" || { test_end; return 1; }
+    [ ! -e "$marker" ]
+    test_end
+}
+
+test_collector_traps_exit_on_term() {
+    test_start "install_collector_traps: TERM stops the loop, cleans pidfile, logs 143"
+    local __FD_LOGS="$FD_LOGS"
+    local pf="$FD_PID_DIR/t.pid"
+    bash -c 'source "$1"; write_pidfile "$2"; install_collector_traps tstream "$2"
+             while true; do fd_sleep 30; done' _ "$FD_LIB/lib_common.sh" "$pf" &
+    local pid=$!
+    sleep 0.5
+    assert_file_exists "$pf" "pidfile written" || { kill -9 "$pid" 2>/dev/null; test_end; return 1; }
+    kill -TERM "$pid"
+    local i
+    for i in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done
+    local alive=0
+    kill -0 "$pid" 2>/dev/null && { alive=1; kill -9 "$pid" 2>/dev/null; }
+    wait "$pid" 2>/dev/null
+    local rc=0
+    assert_eq 0 $alive "collector must exit promptly on TERM (not wait for sleep 30)" || rc=1
+    [ ! -e "$pf" ] || { echo "pidfile still present" >&2; rc=1; }
+    assert_contains "$(cat "$FD_LOGS/diag_events.log" 2>/dev/null)" "tstream collector exiting (code=143)" "real exit code logged" || rc=1
+    [ "$rc" -eq 0 ]
+    test_end
+}
+
+test_collector_traps_int_exits_130() {
+    test_start "install_collector_traps: SIGINT exits 130 via the EXIT trap"
+    local __FD_LOGS="$FD_LOGS"
+    local pf="$FD_PID_DIR/i.pid"
+    # Self-sent INT: a background job of a non-interactive shell would have
+    # SIGINT ignored on entry (and ignored signals cannot be trapped).
+    bash -c 'source "$1"; write_pidfile "$2"; install_collector_traps istream "$2"; kill -INT $$; sleep 5; exit 0' _ "$FD_LIB/lib_common.sh" "$pf"
+    local rc=$?
+    assert_eq 130 $rc "exit status 130" || { test_end; return 1; }
+    assert_contains "$(cat "$FD_LOGS/diag_events.log")" "istream collector exiting (code=130)" "logged" || { test_end; return 1; }
+    [ ! -e "$pf" ]
+    test_end
+}
+
+test_collector_traps_log_real_exit_code() {
+    test_start "EXIT trap logs the real exit code (not 0 after rm)"
+    local __FD_LOGS="$FD_LOGS"
+    local pf="$FD_PID_DIR/e.pid"
+    bash -c 'source "$1"; write_pidfile "$2"; install_collector_traps estream "$2"; exit 7' _ "$FD_LIB/lib_common.sh" "$pf"
+    local rc=$?
+    assert_eq 7 $rc "exit status preserved" || { test_end; return 1; }
+    assert_contains "$(cat "$FD_LOGS/diag_events.log")" "estream collector exiting (code=7)" "logged code" || { test_end; return 1; }
+    [ ! -e "$pf" ]
+    test_end
+}
+
+test_collector_traps_run_extra_cleanup() {
+    test_start "install_collector_traps runs the extra cleanup function"
+    local __FD_LOGS="$FD_LOGS"
+    local marker="$TEST_DIR/extra_ran"
+    bash -c 'source "$1"; m=$3; extra() { touch "$m"; }; install_collector_traps x "$2" extra; exit 0' _ "$FD_LIB/lib_common.sh" "$FD_PID_DIR/x.pid" "$marker"
+    assert_file_exists "$marker" "extra cleanup hook ran"
+    test_end
+}
+
+test_fd_sleep_does_not_hold_instance_lock() {
+    test_start "fd_sleep child does not inherit instance-lock fd 200"
+    local __FD_LOGS="$FD_LOGS"
+    source "$FD_LIB/lib_common.sh"
+    local lock="$FD_PID_DIR/inherit.lock" rc=0
+    (
+        exec 200>"$lock"
+        flock -n 200
+        fd_sleep 3 &
+        sleep 0.3
+        kid=$(pgrep -P $! sleep | head -1)
+        [ -n "$kid" ] || exit 2
+        if [ -e "/proc/$kid/fd/200" ]; then exit 3; fi
+        kill $! 2>/dev/null
+        pkill -P $! 2>/dev/null
+        exit 0
+    )
+    rc=$?
+    assert_eq 0 $rc "sleep child must not have fd 200 (rc 3 = inherited)"
+    test_end
+}
+
+test_prune_async_releases_lock_fd() {
+    test_start "prune_async does not keep the instance lock held"
+    local __FD_LOGS="$FD_LOGS"
+    source "$FD_LIB/lib_common.sh"
+    local lock="$FD_PID_DIR/prune_inherit.lock"
+    (
+        exec 200>"$lock"
+        flock -n 200
+        # A slow background prune must not own fd 200: replace find with a sleeper
+        find() { sleep 2; }
+        prune_async stream
+        sleep 0.3
+        me=$BASHPID
+        kids=$(pgrep -P "$me")
+        [ -n "$kids" ] || exit 2
+        for pid in $kids; do
+            if [ -e "/proc/$pid/fd/200" ]; then echo "fd200 leaked to $pid" >&2; pkill -P "$me"; exit 3; fi
+        done
+        pkill -P "$me"
+        exit 0
+    )
+    assert_eq 0 $? "background prune must not hold fd 200"
+    test_end
+}
+
+test_atomic_write_file() {
+    test_start "atomic_write_file replaces file atomically, no temp left"
+    local __FD_LOGS="$FD_LOGS"
+    source "$FD_LIB/lib_common.sh"
+    local f="$TEST_DIR/atomic.txt" rc=0
+    echo old > "$f"
+    printf 'new content\n' | atomic_write_file "$f" || rc=1
+    assert_eq "new content" "$(cat "$f")" "content replaced" || rc=1
+    local leftovers; leftovers=$(ls "$TEST_DIR" | grep -c 'atomic.txt.tmp' || true)
+    assert_eq 0 "$leftovers" "no temp file left" || rc=1
+    [ "$rc" -eq 0 ]
+    test_end
+}
+
+test_card_hwmon_prefers_card_over_name() {
+    test_start "fd_resolve_hwmons picks the hwmon of the configured GPU card"
+    local __FD_LOGS="$FD_LOGS"
+    source "$FD_LIB/lib_common.sh"
+    local card="$TEST_DIR/card1/device"
+    mkdir -p "$card/hwmon/hwmon7"
+    echo 40000 > "$card/hwmon/hwmon7/temp1_input"
+    local rc=0
+    assert_eq "$card/hwmon/hwmon7" "$(card_hwmon "$card")" "card hwmon found" || rc=1
+    card_hwmon "$TEST_DIR/nocard/device" && rc=1
+    FD_AMDGPU_CARD_PATH="$card"; FD_AMDGPU_HWMON_PATH="auto"
+    FD_CPU_HWMON_PATH="$TEST_DIR/none"; FD_NVME_HWMON_PATH="$TEST_DIR/none"
+    fd_resolve_hwmons
+    assert_eq "$card/hwmon/hwmon7" "$FD_AMDGPU_HWMON_PATH" "amdgpu hwmon belongs to the card" || rc=1
+    [ "$rc" -eq 0 ]
+    test_end
+}
+
+test_session_marker_atomic_and_complete() {
+    test_start "session markers are complete JSON written via temp+rename"
+    local __FD_LOGS="$FD_LOGS"
+    source "$FD_LIB/lib_common.sh"
+    local sid="bootx_123456" rc=0
+    write_session_marker "running" "$sid"
+    local f="$FD_LOGS/sessions/${sid}.session"
+    assert_contains "$(cat "$f")" '"status": "running"' "running marker" || rc=1
+    mark_session_crashed "$sid"
+    assert_contains "$(cat "$f")" '"status": "crashed"' "crashed marker" || rc=1
+    local tmps; tmps=$(ls "$FD_LOGS/sessions" | grep -c '\.tmp\.' || true)
+    assert_eq 0 "$tmps" "no temp files left behind" || rc=1
+    [ "$rc" -eq 0 ]
+    test_end
+}
+
+test_conf_pid_dir_default_is_private() {
+    test_start "diag.conf default FD_PID_DIR is under XDG_RUNTIME_DIR (or per-uid dir)"
+    local rc=0 out
+    out=$(env -u FD_PID_DIR -u FD_LOGS XDG_RUNTIME_DIR=/run/user/4242 FD_ROOT="$TEST_DIR/r" \
+        bash -c 'source "$1"; echo "$FD_PID_DIR"' _ "$(dirname "$0")/../diag.conf")
+    assert_eq "/run/user/4242" "$out" "uses XDG_RUNTIME_DIR" || rc=1
+    out=$(env -u FD_PID_DIR -u FD_LOGS -u XDG_RUNTIME_DIR FD_ROOT="$TEST_DIR/r" \
+        bash -c 'source "$1"; echo "$FD_PID_DIR"' _ "$(dirname "$0")/../diag.conf")
+    assert_eq "/tmp/freeze-diag-$(id -u)" "$out" "per-uid fallback, never bare /tmp" || rc=1
+    [ "$rc" -eq 0 ]
+    test_end
+}
+
+test_conf_sudo_commands_are_pinned() {
+    test_start "diag.conf privileged commands are sudo -n with exact absolute args"
+    local rc=0 out
+    out=$(env -u FD_LOGS FD_ROOT="$TEST_DIR/r" bash -c 'source "$1"; echo "$FD_DMESG_CMD|$FD_DMESG_PROBE_CMD|$FD_JOURNAL_CMD|$FD_AMDGPU_DEBUG_MASK_CMD"' _ "$(dirname "$0")/../diag.conf")
+    assert_eq "sudo -n /usr/bin/dmesg -w --time-format iso|sudo -n /usr/bin/dmesg --time-format iso|sudo -n /usr/bin/journalctl -f -p warn --no-pager -o short-iso|sudo -n /usr/bin/tee /sys/module/amdgpu/parameters/debug_mask" "$out" "exact sudoers-matching commands" || rc=1
+    [ "$rc" -eq 0 ]
+    test_end
+}
+
+run_tests "$0" "$@"
