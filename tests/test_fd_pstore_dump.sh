@@ -1,252 +1,285 @@
 #!/bin/bash
-# Unit tests for bin/fd-pstore-dump
+# Hermetic tests for bin/fd-pstore-dump.
+#
+# The helper is run for real, unprivileged, through its test seam
+# (FD_PSTORE_TEST=1, honoured only when EUID != 0): the pstore source dirs and
+# the privilege-drop binary (setpriv) are replaced by a fake directory and a
+# recording mock. No sudo, no root, no real /sys/fs/pstore access.
 source "$(dirname "$0")/test_runner.sh"
 
-# ---- Validation tests ----
-# Each test runs the validation logic from fd-pstore-dump in isolation
-# via bash -c, overriding commands (id, stat, realpath) as needed.
+HELPER="$(cd "$(dirname "$0")/.." && pwd)/bin/fd-pstore-dump"
+
+# Mock setpriv: logs its argv, drops its own options (up to "--") and execs
+# the rest as the current (unprivileged) user.
+make_mock_setpriv() {
+    local mock="$TEST_DIR/mock_setpriv"
+    cat > "$mock" <<MOCK
+#!/bin/bash
+printf '%s\n' "\$*" >> "$TEST_DIR/setpriv.log"
+while [ "\$#" -gt 0 ] && [ "\$1" != "--" ]; do shift; done
+shift
+exec "\$@"
+MOCK
+    chmod +x "$mock"
+    echo "$mock"
+}
+
+# run_helper SRCS(colon-separated) ARGS...   -> sets output, rc
+run_helper() {
+    local srcs="$1"; shift
+    local mock; mock="$(make_mock_setpriv)"
+    rc=0
+    output=$(FD_PSTORE_TEST=1 FD_PSTORE_SRCS="$srcs" FD_PSTORE_SETPRIV="$mock" \
+        SUDO_UID="${T_SUDO_UID-$(id -u)}" SUDO_GID="${T_SUDO_GID-$(id -g)}" \
+        bash "$HELPER" "$@" 2>&1) || rc=$?
+}
+
+# Label the helper derives for a source dir.
+src_label() { echo "$(basename "$(dirname "$1")")-$(basename "$1")"; }
 
 test_no_args() {
     test_start "exits 1 with no arguments"
-    local rc
-    output=$(bash "$(dirname "$0")/../bin/fd-pstore-dump" 2>&1) || rc=$?
-    rc=${rc:-0}
-    assert_eq 1 $rc "exit 1" || { test_end; return 1; }
-    assert_contains "$output" "usage:" "usage message" || { test_end; return 1; }
+    run_helper ""
+    assert_eq 1 "$rc" "exit 1" || { test_end; return 1; }
+    assert_contains "$output" "usage:" || { test_end; return 1; }
     test_end
 }
 
-test_not_root() {
-    test_start "exits 1 when not root"
-    local output rc
-    output=$(bash -c '
-        id() { echo "1000"; }
-        DEST="/tmp/test"
-        [ "$(id -u)" -eq 0 ] || { echo "fd-pstore-dump: must run as root (via sudo)" >&2; exit 1; }
-    ' 2>&1) || rc=$?
-    rc=${rc:-0}
-    assert_eq 1 $rc "exit 1" || { test_end; return 1; }
-    assert_contains "$output" "must run as root" || { test_end; return 1; }
+test_two_args() {
+    test_start "exits 1 with more than one argument"
+    run_helper "" "$TEST_DIR" "$TEST_DIR"
+    assert_eq 1 "$rc" "exit 1" || { test_end; return 1; }
+    assert_contains "$output" "usage:" || { test_end; return 1; }
     test_end
 }
 
-test_root_no_sudo_uid() {
-    test_start "exits 1 when SUDO_UID is unset"
-    local output rc
-    output=$(bash -c '
-        id() { echo "0"; }
-        [ "$(id -u)" -eq 0 ] || exit 1
-        CALLER_UID="${SUDO_UID:-0}"
-        [ "$CALLER_UID" != "0" ] || { echo "fd-pstore-dump: refusing without SUDO_UID (run via sudo, not as root shell)" >&2; exit 1; }
-    ' 2>&1) || rc=$?
-    rc=${rc:-0}
-    assert_eq 1 $rc "exit 1" || { test_end; return 1; }
+test_not_root_without_test_seam() {
+    test_start "non-root without test seam refuses, ignoring env overrides"
+    local d="$TEST_DIR/d1"; mkdir -p "$d"
+    local out rc=0
+    out=$(FD_PSTORE_SRCS="/etc" FD_PSTORE_SETPRIV=/bin/true SUDO_UID="$(id -u)" SUDO_GID="$(id -g)" \
+        bash "$HELPER" "$d" 2>&1) || rc=$?
+    assert_eq 1 "$rc" "exit 1" || { test_end; return 1; }
+    assert_contains "$out" "must run as root" || { test_end; return 1; }
+    test_end
+}
+
+test_overrides_only_in_nonroot_branch() {
+    test_start "env overrides are confined to the non-root test branch"
+    # Every FD_PSTORE_* reference must sit inside the 'elif' test branch
+    # (between it and the following 'fi'), unreachable when EUID==0.
+    local outside
+    outside=$(awk '
+        /^elif \[ "\$\{FD_PSTORE_TEST/ {in_t=1; next}
+        /^fi/ {in_t=0}
+        /FD_PSTORE_/ && !in_t && !/^#/ {print}
+    ' "$HELPER")
+    assert_empty "$outside" "no FD_PSTORE_* use outside test branch" || { test_end; return 1; }
+    test_end
+}
+
+test_no_sudo_uid() {
+    test_start "refuses when SUDO_UID is unset"
+    local d="$TEST_DIR/d2"; mkdir -p "$d"
+    T_SUDO_UID="" run_helper "" "$d"
+    assert_eq 1 "$rc" "exit 1" || { test_end; return 1; }
     assert_contains "$output" "refusing without SUDO_UID" || { test_end; return 1; }
     test_end
 }
 
-test_root_sudo_uid_zero() {
-    test_start "exits 1 when SUDO_UID is 0 (root shell)"
-    local output rc
-    output=$(bash -c '
-        id() { echo "0"; }
-        SUDO_UID=0
-        [ "$(id -u)" -eq 0 ] || exit 1
-        CALLER_UID="${SUDO_UID:-0}"
-        [ "$CALLER_UID" != "0" ] || { echo "fd-pstore-dump: refusing without SUDO_UID (run via sudo, not as root shell)" >&2; exit 1; }
-    ' 2>&1) || rc=$?
-    rc=${rc:-0}
-    assert_eq 1 $rc "exit 1" || { test_end; return 1; }
+test_sudo_uid_zero() {
+    test_start "refuses when SUDO_UID is 0"
+    local d="$TEST_DIR/d3"; mkdir -p "$d"
+    T_SUDO_UID=0 run_helper "" "$d"
+    assert_eq 1 "$rc" "exit 1" || { test_end; return 1; }
     assert_contains "$output" "refusing without SUDO_UID" || { test_end; return 1; }
     test_end
 }
 
-test_dest_does_not_exist() {
-    test_start "exits 1 when dest does not exist"
-    local output rc
-    output=$(bash -c '
-        id() { echo "0"; }
-        SUDO_UID=1000
-        [ "$(id -u)" -eq 0 ] || exit 1
-        CALLER_UID="${SUDO_UID:-0}"
-        [ "$CALLER_UID" != "0" ] || exit 1
-
-        DEST="/nonexistent_path_xyz_99999"
-        realpath() { return 1; }
-        DEST="$(realpath -e -- "$DEST" 2>/dev/null)" || { echo "fd-pstore-dump: dest does not exist" >&2; exit 1; }
-    ' 2>&1) || rc=$?
-    rc=${rc:-0}
-    assert_eq 1 $rc "exit 1" || { test_end; return 1; }
-    assert_contains "$output" "dest does not exist" || { test_end; return 1; }
+test_no_sudo_gid() {
+    test_start "refuses when SUDO_GID is unset"
+    local d="$TEST_DIR/d4"; mkdir -p "$d"
+    T_SUDO_GID="" run_helper "" "$d"
+    assert_eq 1 "$rc" "exit 1" || { test_end; return 1; }
+    assert_contains "$output" "SUDO_GID" || { test_end; return 1; }
     test_end
 }
 
-test_dest_is_not_directory() {
-    test_start "exits 1 when dest is a file, not dir"
-    local output rc
-    local tmpf
-    tmpf=$(mktemp /tmp/pstore_dest_file.XXXXXX)
-    output=$(DEST="$tmpf" bash -c '
-        id() { echo "0"; }
-        SUDO_UID=1000
-        [ "$(id -u)" -eq 0 ] || exit 1
-        CALLER_UID="${SUDO_UID:-0}"
-        [ "$CALLER_UID" != "0" ] || exit 1
-
-        DEST="'"$tmpf"'"
-        [ -d "$DEST" ] || { echo "fd-pstore-dump: dest is not a directory" >&2; exit 1; }
-    ' 2>&1) || rc=$?
-    rc=${rc:-0}
-    assert_eq 1 $rc "exit 1" || { rm -f "$tmpf"; test_end; return 1; }
-    assert_contains "$output" "dest is not a directory" || { rm -f "$tmpf"; test_end; return 1; }
-    rm -f "$tmpf"
+test_relative_dest() {
+    test_start "refuses a relative dest path"
+    run_helper "" "relative/dir"
+    assert_eq 1 "$rc" "exit 1" || { test_end; return 1; }
+    assert_contains "$output" "absolute" || { test_end; return 1; }
     test_end
 }
 
-test_dest_owner_mismatch() {
-    test_start "exits 1 when dest not owned by SUDO_UID"
-    local output rc
-    local tmpdir
-    tmpdir=$(mktemp -d /tmp/pstore_owner.XXXXXX)
-    output=$(bash -c '
-        DEST="'"$tmpdir"'"
-        stat() {
-            if [ "$1" = "-c" ] && [ "$2" = "%u" ]; then echo "9999"; return 0; fi
-            command stat "$@"
-        }
-        CALLER_UID=1000
-        DEST_UID="$(stat -c %u -- "$DEST" 2>/dev/null || echo 9999)"
-        [ "$DEST_UID" = "$CALLER_UID" ] || { echo "fd-pstore-dump: dest must be owned by the invoking user (uid $CALLER_UID)" >&2; exit 1; }
-    ' 2>&1) || rc=$?
-    rc=${rc:-0}
-    assert_eq 1 $rc "exit 1" || { rm -rf "$tmpdir"; test_end; return 1; }
-    assert_contains "$output" "must be owned" || { rm -rf "$tmpdir"; test_end; return 1; }
-    rm -rf "$tmpdir"
+test_dotdot_dest() {
+    test_start "refuses a dest containing .."
+    local d="$TEST_DIR/d5"; mkdir -p "$d"
+    run_helper "" "$d/../d5"
+    assert_eq 1 "$rc" "exit 1" || { test_end; return 1; }
+    assert_contains "$output" "'..'" || { test_end; return 1; }
+    run_helper "" "$d/.."
+    assert_eq 1 "$rc" "exit 1 trailing .." || { test_end; return 1; }
     test_end
 }
 
-# ---- Pstore copy logic tests ----
-# These test the actual file operations that fd-pstore-dump performs.
-# We cannot run the script as root, so we test the copy logic directly.
-
-test_pstore_copies_records() {
-    test_start "copies pstore records to dest"
-    local __FD_LOGS="$FD_LOGS"
-
-    local dest="$TEST_DIR/pstore_dest"
-    local pstore_src="$TEST_DIR/pstore_src"
-    mkdir -p "$dest" "$pstore_src"
-    echo "panic record content" > "$pstore_src/dmesg.txt"
-
-    OUT="$dest/pstore"
-    mkdir -p "$OUT"
-
-    copied=0
-    for src in "$pstore_src"; do
-        [ -d "$src" ] || continue
-        label=$(basename "$(dirname "$src")")-$(basename "$src")
-        ls -laR "$src" > "$OUT/listing-$label.txt" 2>/dev/null || true
-        if [ -n "$(ls -A "$src" 2>/dev/null)" ]; then
-            cp -r -- "$src" "$OUT/copy-$label" 2>/dev/null && copied=1
-        fi
-    done
-
-    local expected_label
-    expected_label="$(basename "$(dirname "$pstore_src")")-$(basename "$pstore_src")"
-    assert_file_exists "$OUT/listing-${expected_label}.txt" "listing file" || { test_end; return 1; }
-    assert_dir_exists "$OUT/copy-${expected_label}" "copy dir" || { test_end; return 1; }
-    assert_file_exists "$OUT/copy-${expected_label}/dmesg.txt" "copied record" || { test_end; return 1; }
-    assert_eq 1 $copied "copied=1" || { test_end; return 1; }
-
+test_nonexistent_dest() {
+    test_start "refuses a non-existent dest"
+    run_helper "" "$TEST_DIR/nope"
+    assert_eq 1 "$rc" "exit 1" || { test_end; return 1; }
+    assert_contains "$output" "does not exist" || { test_end; return 1; }
     test_end
 }
 
-test_pstore_no_records() {
-    test_start "writes listings even with empty pstore dirs"
-    local __FD_LOGS="$FD_LOGS"
-
-    local dest="$TEST_DIR/pstore_empty_dest"
-    local pstore_src="$TEST_DIR/pstore_empty_src"
-    mkdir -p "$dest" "$pstore_src"
-
-    OUT="$dest/pstore"
-    mkdir -p "$OUT"
-
-    copied=0
-    for src in "$pstore_src"; do
-        [ -d "$src" ] || continue
-        label=$(basename "$(dirname "$src")")-$(basename "$src")
-        ls -laR "$src" > "$OUT/listing-$label.txt" 2>/dev/null || true
-        if [ -n "$(ls -A "$src" 2>/dev/null)" ]; then
-            cp -r -- "$src" "$OUT/copy-$label" 2>/dev/null && copied=1
-        fi
-    done
-
-    local expected_label
-    expected_label="$(basename "$(dirname "$pstore_src")")-$(basename "$pstore_src")"
-    assert_file_exists "$OUT/listing-${expected_label}.txt" "listing file" || { test_end; return 1; }
-    assert_eq 0 $copied "copied=0 for empty" || { test_end; return 1; }
-
+test_file_dest() {
+    test_start "refuses a dest that is a regular file"
+    echo x > "$TEST_DIR/afile"
+    run_helper "" "$TEST_DIR/afile"
+    assert_eq 1 "$rc" "exit 1" || { test_end; return 1; }
+    assert_contains "$output" "not a directory" || { test_end; return 1; }
     test_end
 }
 
-test_pstore_multiple_sources() {
-    test_start "copies records from multiple pstore sources"
-    local __FD_LOGS="$FD_LOGS"
-
-    local dest="$TEST_DIR/pstore_multi_dest"
-    local pstore_src1="$TEST_DIR/pstore_src1"
-    local pstore_src2="$TEST_DIR/pstore_src2"
-    mkdir -p "$dest" "$pstore_src1" "$pstore_src2"
-    echo "record1" > "$pstore_src1/record.txt"
-    echo "record2" > "$pstore_src2/record.txt"
-
-    OUT="$dest/pstore"
-    mkdir -p "$OUT"
-
-    copied=0
-    for src in "$pstore_src1" "$pstore_src2"; do
-        [ -d "$src" ] || continue
-        label=$(basename "$(dirname "$src")")-$(basename "$src")
-        ls -laR "$src" > "$OUT/listing-$label.txt" 2>/dev/null || true
-        if [ -n "$(ls -A "$src" 2>/dev/null)" ]; then
-            cp -r -- "$src" "$OUT/copy-$label" 2>/dev/null && copied=1
-        fi
-    done
-
-    local label1; label1="$(basename "$(dirname "$pstore_src1")")-$(basename "$pstore_src1")"
-    local label2; label2="$(basename "$(dirname "$pstore_src2")")-$(basename "$pstore_src2")"
-    assert_file_exists "$OUT/listing-${label1}.txt" "src1 listing" || { test_end; return 1; }
-    assert_file_exists "$OUT/listing-${label2}.txt" "src2 listing" || { test_end; return 1; }
-    assert_dir_exists "$OUT/copy-${label1}" "src1 copy" || { test_end; return 1; }
-    assert_dir_exists "$OUT/copy-${label2}" "src2 copy" || { test_end; return 1; }
-    assert_eq 1 $copied "copied=1" || { test_end; return 1; }
-
+test_symlink_dest() {
+    test_start "refuses a dest that is a symlink (even to an owned dir)"
+    mkdir -p "$TEST_DIR/real_dest"
+    ln -s "$TEST_DIR/real_dest" "$TEST_DIR/link_dest"
+    run_helper "" "$TEST_DIR/link_dest"
+    assert_eq 1 "$rc" "exit 1" || { test_end; return 1; }
+    assert_contains "$output" "symlink" || { test_end; return 1; }
+    assert_eq 0 "$(ls -A "$TEST_DIR/real_dest" | wc -l)" "nothing written through link" || { test_end; return 1; }
     test_end
 }
 
-test_pstore_source_does_not_exist() {
-    test_start "skips non-existent pstore sources gracefully"
-    local __FD_LOGS="$FD_LOGS"
+test_wrong_owner() {
+    test_start "refuses a dest not owned by SUDO_UID"
+    local d="$TEST_DIR/d6"; mkdir -p "$d"
+    T_SUDO_UID=$(( $(id -u) + 1 )) run_helper "" "$d"
+    assert_eq 1 "$rc" "exit 1" || { test_end; return 1; }
+    assert_contains "$output" "owned by the invoking user" || { test_end; return 1; }
+    test_end
+}
 
-    local dest="$TEST_DIR/pstore_skip_dest"
-    mkdir -p "$dest"
+test_copies_records() {
+    test_start "copies pstore records and listings as the user"
+    local d="$TEST_DIR/d7" src="$TEST_DIR/fakeps1"
+    mkdir -p "$d" "$src/001"
+    echo "panic record" > "$src/001/dmesg.txt"
+    run_helper "$src" "$d"
+    assert_eq 0 "$rc" "exit 0: $output" || { test_end; return 1; }
+    assert_contains "$output" "records copied" || { test_end; return 1; }
+    local out label
+    out=$(ls -d "$d"/pstore.* | head -1)
+    label="$(src_label "$src")"
+    assert_file_exists "$out/listing-$label.txt" "listing" || { test_end; return 1; }
+    assert_file_exists "$out/copy-$label/001/dmesg.txt" "record" || { test_end; return 1; }
+    assert_eq "panic record" "$(cat "$out/copy-$label/001/dmesg.txt")" "content" || { test_end; return 1; }
+    assert_eq 700 "$(stat -c %a "$out")" "out dir mode" || { test_end; return 1; }
+    test_end
+}
 
-    OUT="$dest/pstore"
-    mkdir -p "$OUT"
+test_all_writes_via_setpriv() {
+    test_start "every destination write goes through the privilege drop"
+    local d="$TEST_DIR/d8" src="$TEST_DIR/fakeps2"
+    mkdir -p "$d" "$src"; echo r > "$src/r"
+    rm -f "$TEST_DIR/setpriv.log"
+    run_helper "$src" "$d"
+    local log; log=$(cat "$TEST_DIR/setpriv.log")
+    assert_contains "$log" "--reuid=$(id -u) --regid=$(id -g) --init-groups --no-new-privs -- mktemp" "mktemp as user" || { test_end; return 1; }
+    assert_contains "$log" "-- tee" "listing as user" || { test_end; return 1; }
+    assert_contains "$log" "-- mkdir -m 700" "copy dir as user" || { test_end; return 1; }
+    assert_contains "$log" "-xf - --no-same-owner" "extract as user" || { test_end; return 1; }
+    test_end
+}
 
-    copied=0
-    for src in "/nonexistent/pstore/path"; do
-        [ -d "$src" ] || continue
-        label=$(basename "$(dirname "$src")")-$(basename "$src")
-        ls -laR "$src" > "$OUT/listing-$label.txt" 2>/dev/null || true
-        if [ -n "$(ls -A "$src" 2>/dev/null)" ]; then
-            cp -r -- "$src" "$OUT/copy-$label" 2>/dev/null && copied=1
-        fi
-    done
+test_setpriv_missing_fails_closed() {
+    test_start "fails closed when setpriv is unavailable"
+    local d="$TEST_DIR/d9"; mkdir -p "$d"
+    rc=0
+    output=$(FD_PSTORE_TEST=1 FD_PSTORE_SRCS="" FD_PSTORE_SETPRIV="$TEST_DIR/no_such_setpriv" \
+        SUDO_UID="$(id -u)" SUDO_GID="$(id -g)" bash "$HELPER" "$d" 2>&1) || rc=$?
+    assert_eq 1 "$rc" "exit 1" || { test_end; return 1; }
+    assert_contains "$output" "setpriv not available" || { test_end; return 1; }
+    assert_eq 0 "$(ls -A "$d" | wc -l)" "nothing created" || { test_end; return 1; }
+    test_end
+}
 
-    assert_eq 0 $copied "copied=0 when source missing" || { test_end; return 1; }
+test_no_records() {
+    test_start "reports no records for an empty or missing source"
+    local d="$TEST_DIR/d10" src="$TEST_DIR/fakeps_empty"
+    mkdir -p "$d" "$src"
+    run_helper "$src:$TEST_DIR/missing_src" "$d"
+    assert_eq 0 "$rc" "exit 0" || { test_end; return 1; }
+    assert_contains "$output" "no pstore records" || { test_end; return 1; }
+    test_end
+}
 
+test_rerun_does_not_nest() {
+    test_start "re-running into the same dest creates a fresh directory"
+    local d="$TEST_DIR/d11" src="$TEST_DIR/fakeps3"
+    mkdir -p "$d" "$src"; echo r > "$src/r"
+    run_helper "$src" "$d"; run_helper "$src" "$d"
+    assert_eq 2 "$(ls -d "$d"/pstore.* | wc -l)" "two fresh dirs" || { test_end; return 1; }
+    local out; out=$(ls -d "$d"/pstore.* | head -1)
+    if [ -e "$out/copy-$(src_label "$src")/$(basename "$src")" ]; then
+        echo "nested copy found" >&2; test_end; return 1
+    fi
+    test_end
+}
+
+# ---- Symlink-attack regressions ----
+
+test_attack_planted_pstore_symlink() {
+    test_start "planted dest/pstore symlink to a victim dir is not followed"
+    local d="$TEST_DIR/a1" victim="$TEST_DIR/victim1" src="$TEST_DIR/fakeps4"
+    mkdir -p "$d" "$victim" "$src"; echo r > "$src/r"
+    chmod 755 "$victim"; echo keep > "$victim/file"
+    ln -s "$victim" "$d/pstore"
+    run_helper "$src" "$d"
+    assert_eq 0 "$rc" "exit 0" || { test_end; return 1; }
+    assert_eq "keep" "$(cat "$victim/file")" "victim file untouched" || { test_end; return 1; }
+    assert_eq 1 "$(ls -A "$victim" | wc -l)" "nothing added to victim" || { test_end; return 1; }
+    assert_eq 755 "$(stat -c %a "$victim")" "victim mode unchanged" || { test_end; return 1; }
+    test_end
+}
+
+test_attack_planted_listing_symlink() {
+    test_start "planted symlink at a predictable listing path cannot hit a victim"
+    local d="$TEST_DIR/a2" victim="$TEST_DIR/victim2.txt" src="$TEST_DIR/fakeps5"
+    mkdir -p "$d/pstore" "$src"; echo r > "$src/r"; echo precious > "$victim"
+    ln -s "$victim" "$d/pstore/listing-$(src_label "$src").txt"
+    run_helper "$src" "$d"
+    assert_eq "precious" "$(cat "$victim")" "victim file untouched" || { test_end; return 1; }
+    test_end
+}
+
+test_attack_symlink_in_source() {
+    test_start "symlinks inside a pstore source are archived, not followed"
+    local d="$TEST_DIR/a3" src="$TEST_DIR/fakeps6"
+    mkdir -p "$d" "$src"
+    echo "secret-outside" > "$TEST_DIR/outside.txt"
+    ln -s "$TEST_DIR/outside.txt" "$src/rec"
+    run_helper "$src" "$d"
+    local out; out=$(ls -d "$d"/pstore.* | head -1)
+    if [ ! -L "$out/copy-$(src_label "$src")/rec" ]; then
+        echo "expected symlink to be preserved as a symlink" >&2; test_end; return 1
+    fi
+    test_end
+}
+
+test_attack_symlinked_source_dir() {
+    test_start "a pstore source that is itself a symlink is skipped"
+    local d="$TEST_DIR/a4" real="$TEST_DIR/realsrc" link="$TEST_DIR/linksrc"
+    mkdir -p "$d" "$real"; echo r > "$real/r"; ln -s "$real" "$link"
+    run_helper "$link" "$d"
+    assert_contains "$output" "no pstore records" || { test_end; return 1; }
+    test_end
+}
+
+test_real_setpriv_present() {
+    test_start "util-linux setpriv exists (production dependency)"
+    [ -x /usr/bin/setpriv ] || { test_end; return 77; }
     test_end
 }
 

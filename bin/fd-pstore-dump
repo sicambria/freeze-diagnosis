@@ -5,44 +5,91 @@
 # `diag-start.sh --install`, and allowed via the freeze-diag sudoers
 # drop-in. pstore records (/var/lib/systemd/pstore, /sys/fs/pstore) are
 # root-only, which during the 2026-06 RCA repeatedly left the only real
-# panic backtraces uninspected. This helper closes that gap safely:
-# the destination must be an existing directory owned by the invoking
-# (sudo) user, and only pstore content is ever read.
+# panic backtraces uninspected.
 #
-# Usage: sudo fd-pstore-dump <dest-dir>
+# Security model: root only READS the pstore directories. Every file and
+# directory in the destination is created by a process that has dropped to
+# the invoking user's uid/gid (setpriv), so a symlink planted by the user
+# can never make root create, truncate, chmod or chown anything. The root
+# side is a read-only `tar -c` pipe; the user side is `tar -x`.
+#
+# Usage: sudo fd-pstore-dump <absolute-dest-dir>
+#   <dest-dir> must exist, be a real directory (not a symlink), and be
+#   owned by the invoking user. Records land in <dest-dir>/pstore.XXXXXX/.
 
 set -euo pipefail
 
-DEST="${1:?usage: fd-pstore-dump <dest-dir>}"
+die() { echo "fd-pstore-dump: $*" >&2; exit 1; }
 
-[ "$(id -u)" -eq 0 ] || { echo "fd-pstore-dump: must run as root (via sudo)" >&2; exit 1; }
-CALLER_UID="${SUDO_UID:-0}"
-[ "$CALLER_UID" != "0" ] || { echo "fd-pstore-dump: refusing without SUDO_UID (run via sudo, not as root shell)" >&2; exit 1; }
+# Production values. They are only replaceable when NOT running as root
+# (test mode below), so the environment can never redirect root reads or
+# the privilege-drop helper.
+PSTORE_SRCS=(/var/lib/systemd/pstore /sys/fs/pstore)
+SETPRIV=/usr/bin/setpriv
+TAR=/usr/bin/tar
+LS=/usr/bin/ls
 
-DEST="$(realpath -e -- "$DEST")" || { echo "fd-pstore-dump: dest does not exist" >&2; exit 1; }
-[ -d "$DEST" ] || { echo "fd-pstore-dump: dest is not a directory" >&2; exit 1; }
-DEST_UID="$(stat -c %u -- "$DEST")"
-[ "$DEST_UID" = "$CALLER_UID" ] || {
-    echo "fd-pstore-dump: dest must be owned by the invoking user (uid $CALLER_UID)" >&2
-    exit 1
+if [ "$(id -u)" -eq 0 ]; then
+    PATH=/usr/sbin:/usr/bin:/sbin:/bin
+    export PATH
+elif [ "${FD_PSTORE_TEST:-}" = "1" ]; then
+    # Test seam: unprivileged only. A root process ignores all of these.
+    [ -z "${FD_PSTORE_SRCS:-}" ] || IFS=: read -r -a PSTORE_SRCS <<< "$FD_PSTORE_SRCS"
+    SETPRIV="${FD_PSTORE_SETPRIV:-$SETPRIV}"
+else
+    die "must run as root (via sudo)"
+fi
+
+[ "$#" -eq 1 ] || die "usage: fd-pstore-dump <absolute-dest-dir>"
+DEST="$1"
+
+CALLER_UID="${SUDO_UID:-}"
+CALLER_GID="${SUDO_GID:-}"
+[[ "$CALLER_UID" =~ ^[0-9]+$ && "$CALLER_UID" != "0" ]] \
+    || die "refusing without SUDO_UID (run via sudo, not as root shell)"
+[[ "$CALLER_GID" =~ ^[0-9]+$ ]] || die "refusing without SUDO_GID (run via sudo)"
+
+case "$DEST" in
+    /*) ;;
+    *) die "dest must be an absolute path" ;;
+esac
+case "$DEST" in
+    */..|*/../*|*$'\n'*) die "dest must not contain '..' or newlines" ;;
+esac
+
+[ ! -L "$DEST" ] || die "dest must not be a symlink"
+[ -e "$DEST" ] || die "dest does not exist"
+[ -d "$DEST" ] || die "dest is not a directory"
+[ "$(stat -c %u -- "$DEST")" = "$CALLER_UID" ] \
+    || die "dest must be owned by the invoking user (uid $CALLER_UID)"
+
+[ -x "$SETPRIV" ] || die "setpriv not available ($SETPRIV); install util-linux"
+[ -x "$TAR" ] || die "tar not available ($TAR)"
+
+as_user() {
+    "$SETPRIV" --reuid="$CALLER_UID" --regid="$CALLER_GID" --init-groups \
+        --no-new-privs -- "$@"
 }
 
-OUT="$DEST/pstore"
-mkdir -p "$OUT"
+# Fresh, user-owned, mode 0700 output directory created with user privileges.
+OUT="$(as_user mktemp -d -- "$DEST/pstore.XXXXXX")" || die "cannot create output dir in dest"
 
 copied=0
-for src in /var/lib/systemd/pstore /sys/fs/pstore; do
-    [ -d "$src" ] || continue
-    label=$(basename "$(dirname "$src")")-$(basename "$src")
-    ls -laR "$src" > "$OUT/listing-$label.txt" 2>/dev/null || true
-    # cp -r preserves the record directory structure (e.g. <ts>/001/dmesg.txt)
-    if [ -n "$(ls -A "$src" 2>/dev/null)" ]; then
-        cp -r -- "$src" "$OUT/copy-$label" 2>/dev/null && copied=1
+for src in "${PSTORE_SRCS[@]}"; do
+    if [ ! -d "$src" ] || [ -L "$src" ]; then continue; fi
+    label="$(basename "$(dirname "$src")")-$(basename "$src")"
+    # Listing: root reads, the user-side process writes.
+    "$LS" -laR -- "$src" 2>/dev/null | as_user tee -- "$OUT/listing-$label.txt" >/dev/null || true
+    [ -n "$(ls -A -- "$src" 2>/dev/null)" ] || continue
+    as_user mkdir -m 700 -- "$OUT/copy-$label" || die "cannot create $OUT/copy-$label"
+    # Root: read-only tar stream. User: extraction (no ownership restore,
+    # never root-created). Failures are reported, not hidden.
+    if "$TAR" -C "$src" -cf - . | as_user "$TAR" -C "$OUT/copy-$label" -xf - --no-same-owner; then
+        copied=1
+    else
+        echo "fd-pstore-dump: warning: copying $src failed or was partial" >&2
     fi
 done
-
-chown -R "$CALLER_UID:${SUDO_GID:-$CALLER_UID}" "$OUT"
-chmod -R u+rwX,go-rwx "$OUT"
 
 if [ "$copied" -eq 1 ]; then
     echo "fd-pstore-dump: pstore records copied to $OUT"

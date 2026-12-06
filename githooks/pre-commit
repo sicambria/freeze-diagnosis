@@ -1,28 +1,44 @@
 #!/bin/bash
-# Pre-commit hook: scan staged files for sensitive data before allowing commit
+# Pre-commit hook: scan the STAGED content of changed files for sensitive
+# data before allowing the commit.
 
 set -euo pipefail
 
 HOOK_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$HOOK_DIR/.." && pwd)"
 
-# Collect staged files (new, modified)
-staged=$(git diff --cached --name-only --diff-filter=ACM 2>/dev/null || true)
+# Added, copied, modified, renamed files. NUL-separated so that spaces,
+# quotes, newlines and non-ASCII names survive intact.
+staged_files=()
+while IFS= read -r -d '' path; do
+    staged_files+=("$path")
+done < <(git -c core.quotePath=off diff --cached --name-only -z --diff-filter=ACMR 2>/dev/null || true)
 
-if [ -z "$staged" ]; then
+if [ "${#staged_files[@]}" -eq 0 ]; then
     exit 0
 fi
 
-# Convert newline-separated list to array
-mapfile -t staged_files <<< "$staged"
-
 echo "Running sensitive data scan on staged files..."
 
-# Run the checker against staged files
-"$REPO_ROOT/tests/check-sensitive.sh" "${staged_files[@]}"
-exit_code=$?
+# Materialise the index version of each file (not the working copy, which
+# may differ after `git add -p` or later edits) into a temp tree.
+scan_dir="$(mktemp -d)"
+trap 'rm -rf "$scan_dir"' EXIT
 
-if [ $exit_code -ne 0 ]; then
+scan_files=()
+for path in "${staged_files[@]}"; do
+    mkdir -p -- "$scan_dir/$(dirname -- "$path")"
+    # Submodule entries have no blob; skip them quietly.
+    git show ":$path" > "$scan_dir/$path" 2>/dev/null || continue
+    scan_files+=("$path")
+done
+
+if [ "${#scan_files[@]}" -eq 0 ]; then
+    exit 0
+fi
+
+# Run the checker from the temp tree so reported paths are repo-relative.
+if ! (cd "$scan_dir" && "$REPO_ROOT/tests/check-sensitive.sh" "${scan_files[@]}"); then
     echo ""
     echo "Commit blocked due to sensitive data. Review the matches above."
     echo "If these are false positives, update tests/check-sensitive.sh to exclude them."

@@ -32,19 +32,33 @@ for f in "${FILES[@]}"; do
     filtered+=("$f")
 done
 
+# is_self FILE: true for this script (its regexes would self-match).
+is_self() {
+    [[ "$1" == tests/check-sensitive.sh || "$1" == */tests/check-sensitive.sh ]]
+}
+
+# check_pattern LABEL REGEX [SEVERITY] [GREP_FLAGS] [EXCLUDE_REGEX]
+#   GREP_FLAGS defaults to -E; pass -iE for case-insensitive matching.
+#   EXCLUDE_REGEX, if given, drops matches whose matched text satisfies it
+#   (the text is matched as ":<match>" because grep -o output is
+#   "file:line:match").
+# grep -I skips binary files itself; text in any encoding (Latin-1 included)
+# is scanned.
 check_pattern() {
     local label="$1"
     local pattern="$2"
     local severity="${3:-HIGH}"
+    local flags="${4:--E}"
+    local exclude="${5:-}"
+    local matches
 
     for f in "${filtered[@]}"; do
-        # Skip this script itself (it contains regex patterns that would self-match)
-        [[ "$f" == *check-sensitive.sh ]] && continue
-        # Skip binary files
-        if file -b --mime-encoding "$f" 2>/dev/null | grep -qv 'us-ascii\|utf-8'; then
-            continue
+        is_self "$f" && continue
+        if [ -n "$exclude" ]; then
+            matches=$(grep -nHIo"${flags#-}" -e "$pattern" -- "$f" 2>/dev/null | grep -vE -- "$exclude" || true)
+        else
+            matches=$(grep -nHI"${flags#-}" -e "$pattern" -- "$f" 2>/dev/null || true)
         fi
-        matches=$(grep -nHE "$pattern" "$f" 2>/dev/null || true)
         if [ -n "$matches" ]; then
             echo -e "${RED}[${severity}] ${label}${NC}"
             echo "$matches" | while IFS= read -r line; do
@@ -61,7 +75,8 @@ echo ""
 # ---- UUID / boot IDs ----
 check_pattern \
     "UUID / boot ID (kernel boot_id, looks like a machine identifier)" \
-    '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+    '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' \
+    HIGH -iE
 
 # ---- MAC addresses ----
 check_pattern \
@@ -72,7 +87,8 @@ check_pattern \
 check_pattern \
     "Public IPv4 address" \
     '([0-9]{1,3}\.){3}[0-9]{1,3}' \
-    "MEDIUM"
+    "MEDIUM" -E \
+    ':(0\.|10\.|127\.|169\.254\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.|192\.0\.2\.|198\.51\.100\.|203\.0\.113\.|255\.)'
 
 # ---- IPv6 (public-looking) ----
 check_pattern \
@@ -88,11 +104,8 @@ if [ -r /etc/passwd ]; then
         [ "$user" = "nobody" ] && continue
         [ ${#user} -lt 4 ] && continue  # skip short names (too many false positives)
         for f in "${filtered[@]}"; do
-            [[ "$f" == *check-sensitive.sh ]] && continue
-            if file -b --mime-encoding "$f" 2>/dev/null | grep -qv 'us-ascii\|utf-8'; then
-                continue
-            fi
-            matches=$(grep -nHE "(^|[^a-zA-Z0-9_.-])${user}([^a-zA-Z0-9_.-]|\$)" "$f" 2>/dev/null || true)
+            is_self "$f" && continue
+            matches=$(grep -nHIE -e "(^|[^a-zA-Z0-9_.-])${user}([^a-zA-Z0-9_.-]|\$)" -- "$f" 2>/dev/null || true)
             if [ -n "$matches" ]; then
                 echo -e "${RED}[HIGH] Real local username '${user}' found${NC}"
                 echo "$matches" | while IFS= read -r line; do
@@ -112,7 +125,16 @@ check_pattern \
 # ---- API keys / tokens (common patterns) ----
 check_pattern \
     "Possible API key/token (hex string >= 32 chars as a value)" \
-    '[a-z0-9_]*([Tt]oken|[Kk]ey|[Ss]ecret|[Pp]assword)\s*[:=]\s*["'"'"']?[A-Za-z0-9+/=_-]{20,}'
+    '[a-z0-9_]*(token|key|secret|password)[a-z0-9_]*["'"'"']?\s*[:=]\s*["'"'"']?[A-Za-z0-9+/=_-]{20,}' \
+    HIGH -iE
+
+# ---- Well-known credential prefixes ----
+check_pattern \
+    "Provider token (GitHub/OpenAI/Slack style prefix)" \
+    '(gh[pousr]_|github_pat_)[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|xox[abeoprs]-[A-Za-z0-9-]{10,}'
+check_pattern \
+    "AWS access key ID" \
+    '(AKIA|ASIA)[0-9A-Z]{16}'
 
 # ---- GPG private keys ----
 check_pattern \
