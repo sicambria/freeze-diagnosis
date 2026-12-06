@@ -349,7 +349,7 @@ All tunables in `diag.conf`:
 | `FD_RETENTION_MINUTES` | 120 | Keep log segments for 2 hours |
 | `FD_MAX_DISK_MB` | 100 | Hard cap on `logs/` directory |
 | `FD_AMDGPU_DEBUG_MASK` | 1 | amdgpu debug verbosity (0=off, 1=INFO, 4=VM, 0x10=RING) |
-| `FD_PID_DIR` | `$XDG_RUNTIME_DIR` | PID/lock directory (mode 0700; falls back to `/tmp/freeze-diag-<uid>`) |
+| `FD_PID_DIR` | `/run/user/<uid>` | PID/lock directory, the same however the tool is launched (mode 0700; falls back to `/tmp/freeze-diag-<uid>`) |
 | `FD_DMESG_PROBE_CMD` | pinned `sudo -n dmesg ...` | Command the dmesg collector runs to check that privileged capture works; override in tests |
 | `FD_TARGETS` | `"opencode kilo"` | Space-separated pgrep patterns for process watchdog |
 
