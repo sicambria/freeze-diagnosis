@@ -136,50 +136,6 @@ SESSIONEOF
     test_end
 }
 
-test_integration_crash_detection() {
-    test_start "crash detection: dead PID triggers crashed status"
-
-    local boot_id="cafe_babe_boot"
-    local epoch=1111111111
-    local session_id="${boot_id}_${epoch}"
-
-    export CURRENT_BOOT="$boot_id"
-    export SESSION_ID="$session_id"
-    source "$(dirname "$0")/../lib/lib_common.sh"
-    eval "current_boot_id() { echo '$boot_id'; }"
-
-    # Create a session marker with "running" status and a dead PID
-    local sf="$FD_LOGS/sessions/${session_id}.session"
-    cat > "$sf" <<SESSIONEOF
-{
-  "boot_id": "$boot_id",
-  "session_id": "$session_id",
-  "started_at": "2026-01-01T12:00:00+00:00",
-  "status": "running",
-  "pid": 99999999
-}
-SESSIONEOF
-
-    # Create symlink (as write_session_marker does)
-    ln -sf "${session_id}.session" "$FD_LOGS/sessions/${boot_id}.session" 2>/dev/null || true
-
-    # Simulate next boot checking for crashed sessions
-    local new_boot="deadbeef_recovery"
-    export CURRENT_BOOT="$new_boot"
-    eval "current_boot_id() { echo '$new_boot'; }"
-
-    local crashed
-    crashed=$(check_crashed_sessions)
-    assert_eq "$session_id" "$crashed" "should detect crashed session with dead PID" || return 1
-
-    # Verify symlink is in the sessions dir
-    local symlink_exists=false
-    [ -L "$FD_LOGS/sessions/${boot_id}.session" ] && symlink_exists=true
-    assert_eq "true" "$symlink_exists" "boot_id symlink should exist" || return 1
-
-    test_end
-}
-
 test_integration_analysis_pipeline() {
     test_start "analysis pipeline: logs -> report generation (end-to-end)"
 

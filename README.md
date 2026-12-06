@@ -85,16 +85,17 @@ Freeze-diag solves this by writing to disk with `O_DSYNC` — every write is a k
 
 ### Collectors
 
-Six independent background processes, each writing to its own timestamped segment file:
+Seven independent background processes, each writing to its own timestamped (UTC) segment file, supervised by `diag-start.sh`:
 
 | Collector | Interval | What It Records |
 |-----------|----------|-----------------|
 | **heartbeat** | 1 s | Epoch timestamp + counter, written with `O_DSYNC`. Last line before the freeze is the freeze timestamp (±1s). |
-| **fast** | 5 s | PSI pressure (CPU/memory/IO), load average, MemAvailable, SwapFree, OOM kill delta, CPU/GPU/NVMe temperatures, top-3 processes by RSS |
+| **fast** | 5 s | PSI pressure (CPU/memory/IO), load average, MemAvailable, swap total/free (`swapt=`, `swapf=`), OOM kill delta, CPU/GPU/NVMe temperatures, top-3 processes by RSS |
 | **gpu** | 5 s | AMD GPU: busy%, VRAM/GTT usage, edge temperature, power draw (W), voltage, runtime power status, connected display connectors |
+| **cpu** | 2 s | Per-CPU frequency min/avg/max, cores near max, boost flag, kernel taint (flips on the first oops) |
 | **watchdog** | 10 s | Per-target process monitoring: RSS, VSZ, CPU%, thread count, FD count, inotify watches, DRI FDs, child processes. Targets: `opencode`, `kilo` |
 | **detailed** | 60 s | Full `/proc/meminfo`, `/proc/vmstat`, `/proc/buddyinfo`, `/proc/slabinfo`, top-30 processes by RSS, inotify owners, socket summary, `iostat`, D-state processes, IRQ counts |
-| **dmesg+journal** | continuous | `dmesg -w` (kernel ring buffer) + `journalctl -f -p warn`. Every line prefixed `D:` or `J:`. Syncpoints every 30s. Requires passwordless sudo. |
+| **dmesg+journal** | continuous | `dmesg -w` (kernel ring buffer) + `journalctl -f -p warn`. Every line prefixed `D:` or `J:` and ending in an `@rcv=<epoch>` receipt time; a `COLLECTOR START` marker opens each run. Needs the pinned sudoers rules. |
 
 ### Session Lifecycle
 
@@ -114,7 +115,7 @@ On next boot, if the previous session is still `running`: `status` → `crashed`
 
 ### Rotation & Space
 
-- Each collector writes to timestamped segment files (10–60 minute segments).
+- Each collector writes to timestamped segment files (10–60 minute segments); names use UTC, e.g. `fast_20260609_123000.log`.
 - Segments older than 2 hours are auto-deleted.
 - Total `logs/` directory hard-capped at **100 MB** — well under your 500 MB/hr budget (actual usage: ~7 MB/hr).
 - Before any write, space is checked; oldest files are pruned if the cap is exceeded.
@@ -149,7 +150,8 @@ On next boot, if the previous session is still `running`: `status` → `crashed`
 
 This runs a 4-step interactive installer:
 
-1. **sudoers drop-in** — copies `sudoers-freeze-diag` to `/etc/sudoers.d/`, enabling passwordless `dmesg` and `journalctl` for kernel log capture
+1. **sudoers drop-in** — copies `sudoers-freeze-diag` to `/etc/sudoers.d/`, enabling passwordless `dmesg` and `journalctl` for kernel log capture. Every rule is pinned to the exact arguments the toolkit uses, and the collectors call them as `sudo -n <exact command>`
+   The installer also places the root-owned pstore helper at `/usr/local/bin/fd-pstore-dump` and checks that util-linux `setpriv` is available
 2. **systemd user service** — installs `freeze-diag.service` to `~/.config/systemd/user/`
 3. **enable & start** — `systemctl --user enable --now freeze-diag.service`
 4. **verification** — confirms the service is active and collectors are running
@@ -347,6 +349,8 @@ All tunables in `diag.conf`:
 | `FD_RETENTION_MINUTES` | 120 | Keep log segments for 2 hours |
 | `FD_MAX_DISK_MB` | 100 | Hard cap on `logs/` directory |
 | `FD_AMDGPU_DEBUG_MASK` | 1 | amdgpu debug verbosity (0=off, 1=INFO, 4=VM, 0x10=RING) |
+| `FD_PID_DIR` | `$XDG_RUNTIME_DIR` | PID/lock directory (mode 0700; falls back to `/tmp/freeze-diag-<uid>`) |
+| `FD_DMESG_PROBE_CMD` | pinned `sudo -n dmesg ...` | Command the dmesg collector runs to check that privileged capture works; override in tests |
 | `FD_TARGETS` | `"opencode kilo"` | Space-separated pgrep patterns for process watchdog |
 
 To increase dmesg verbosity for GPU hang diagnosis:
@@ -524,7 +528,8 @@ fs.inotify.max_user_watches = 524288
 | **Shell** | Bash 4.0+ | Uses `read -r ... <<<` (here-string), `[[` |
 | **GPU** | AMD with amdgpu driver | GPU collector uses `/sys/class/drm/card*/device/` sysfs. Works with NVIDIA via minor config changes |
 | **systemd** | User services (`systemctl --user`) | Required for auto-start. Can still run manually without it |
-| **sudo** | Passwordless `dmesg`, `journalctl` | Only needed for kernel log capture. Collectors run fine without it |
+| **sudo** | The pinned `dmesg`/`journalctl` rules in `sudoers-freeze-diag` | Only needed for kernel log capture. Collectors run fine without it |
+| **util-linux** | `setpriv` | Used by the pstore helper to write crash bundles as your user; the installer checks for it |
 | **Disk** | ext4 (or any non-CoW FS) | `fsync` and `O_DSYNC` are safe on ext4. btrfs/zfs untested |
 | **Memory** | < 10 MB RSS when idle | 16 bash processes, ~8 MB total. Negligible overhead |
 
@@ -558,6 +563,19 @@ The hook runs `tests/check-sensitive.sh` on every commit. To run manually:
 
 ```bash
 tests/check-sensitive.sh
+```
+
+### Kernel hardening safety
+
+`diag-harden.sh` backs up `/etc/default/grub` (`.freeze-diag.<timestamp>`) before each atomic edit and writes sysctl settings to `/etc/sysctl.d/99-zz-freeze-diag.conf`. For experiments, point it at scratch copies with `FD_GRUB_FILE`, `FD_SYSCTL_FILE`, `FD_PROC_SYS`, `FD_PROC_CMDLINE`, `FD_BOOST_*`, `FD_SYSTEMCTL` and `FD_SUDO`.
+
+### Tests
+
+The suite is hermetic: `sudo`, `systemctl` and the real service are mocked, and nothing outside a temp directory is touched.
+
+```bash
+bash tests/run_tests.sh --all     # unit + integration; the last line is RESULT pass=N fail=N skip=N
+bash tests/run_tests.sh --unit --filter <pattern>
 ```
 
 ### Sensitive data policy

@@ -447,33 +447,6 @@ SESSIONEOF
     fi
 }
 
-# ---- Check for crashed session (handles same-boot and cross-boot) ----
-# Returns the session_id of the crashed session (or empty string).
-# Always returns 0 (caller checks output, not exit code — avoids
-# triggering set -e in the caller).
-# Checks ALL session files (including same boot) for "running" status
-# with a dead PID — catches SIGKILL crashes even within the same boot.
-check_crashed_sessions() {
-    local result=""
-    for f in "$FD_LOGS/sessions/"*.session; do
-        [ -f "$f" ] || continue
-        [ -L "$f" ] && continue    # Skip symlinks, process only real files
-        local fname status pid
-        fname=$(basename "$f" .session)
-        status=$(grep -o '"status": *"[^"]*"' "$f" 2>/dev/null | head -1 | cut -d'"' -f4)
-        pid=$(grep -o '"pid": *[0-9]*' "$f" 2>/dev/null | head -1 | cut -d: -f2 | tr -d ' ')
-
-        if [ "$status" = "running" ] && [ -n "$pid" ]; then
-            if ! kill -0 "$pid" 2>/dev/null; then
-                result="$fname"
-                break
-            fi
-        fi
-    done
-    echo "$result"
-    return 0
-}
-
 # ---- Mark crashed session ----
 # Handles both session_id (boot_epoch) and legacy boot_id formats.
 mark_session_crashed() {

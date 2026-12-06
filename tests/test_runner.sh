@@ -232,6 +232,7 @@ mock_setup() {
     export FD_MAX_DISK_MB=5000
     export FD_TARGETS="opencode testapp"
     export FD_AMDGPU_CARD_PATH=""
+    export FD_DMESG_PROBE_CMD="false"
     export FD_DMESG_CMD="echo dmesg-mock"
     export FD_JOURNAL_CMD="echo journal-mock"
     export FD_AMDGPU_DEBUG_MASK_CMD="echo"

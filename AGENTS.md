@@ -5,32 +5,37 @@ Zero-dependency Bash toolkit for diagnosing Linux system freezes. Records system
 ## Tech Stack
 
 - **Language:** Pure Bash, no deps
-- **Runtime:** Linux `/proc`, `/sys`, `systemctl --user`, `sudo`
+- **Runtime:** Linux `/proc`, `/sys`, `systemctl --user`, `sudo`, and util-linux `setpriv` (the installer checks for it; the root pstore helper uses it to drop privileges)
 - **License:** AGPL-3.0
 
 ## Architecture
 
 - **`diag-start.sh`** is both launcher and **supervisor** — it monitors child collectors and restarts them if they die (up to 5 times each). Writes a per-session **context snapshot** (`logs/context_<session>.log`: kernel, cmdline, BIOS/microcode, boost/governor, panic sysctls, amdgpu params) and launches 7 background collectors:
   - `heartbeat` (1s) — `durable_line()` via `dd oflag=append,dsync`
-  - `fast` (5s) — PSI, load, swap, temps, OOM, top-3 procs
+  - `fast` (5s) — PSI, load, swap (`swapt=` total, `swapf=` free), temps, OOM, top-3 procs
   - `gpu` (5s) — AMD GPU sysfs: busy%, VRAM, temp, power, runtime
   - `cpu` (2s) — per-CPU freq min/avg/max, cores near fmax, boost flag, kernel taint (flips on first oops — pre-panic signal)
   - `watchdog` (10s) — per-target RSS/VSZ/fd/inotify/DRI
   - `detailed` (60s) — full `/proc` snapshot, D-state, iostat, IRQ
-  - `dmesg` (continuous) — `dmesg -w` + `journalctl -f` via sudo, fsync per line
+  - `dmesg` (continuous) — `dmesg -w` + `journalctl -f` via `sudo -n`, fsync per line. Each line ends with an `@rcv=<epoch>` receipt timestamp (immune to suspend drift in dmesg's own clock) and each start writes a `--- COLLECTOR START ... ---` marker. Availability is probed with `FD_DMESG_PROBE_CMD` (the real pinned command, never `sudo -n true`)
 - **Session lifecycle:** each boot creates `<boot_id>_<epoch>.session` marker. Clean stop → `stopped`. Next boot sees `running` with dead PID → marks `crashed`, auto-runs `diag-report.sh`, which also freezes a **crash bundle** in `archive/crash_<session>_<ts>/` (pre-crash segments, context, previous-boot journal tail + kernel-fault lines, pstore records via `fd-pstore-dump`) — bundles are never pruned.
 - **hwmon resolution:** `fd_resolve_hwmons()` resolves sensor paths by chip name (`k10temp`/`amdgpu`/`nvme`) at collector start; `hwmonN` numbering is not stable across boots.
-- **Segment rotation:** log files split every 10–60 min windows (configurable per stream in `diag.conf`). Oldest pruned past `FD_RETENTION_MINUTES` (default 90 days) and `FD_MAX_DISK_MB` (5 GB) — both via single `find` calls, never bash loops over the segment set.
+- **Runtime dir:** `FD_PID_DIR` defaults to `${XDG_RUNTIME_DIR:-/tmp/freeze-diag-<uid>}`, is created mode 0700 and refused if owned by someone else. Never hard-code a `/tmp` pid or lock path.
+- **Segment rotation:** log files split every 10–60 min windows (configurable per stream in `diag.conf`); names are UTC (`<stream>_YYYYMMDD_HHMMSS.log`). Oldest pruned past `FD_RETENTION_MINUTES` (default 90 days) and `FD_MAX_DISK_MB` (5 GB) — both via single `find` calls, never bash loops over the segment set.
 - **Post-mortem:** `diag-analyze.sh` scores 7 categories (KERNEL FAULT first — oops/GPF/lockup/MCE from the dmesg stream + previous-boot journal, plus pstore record detection — then GPU/OOM/NVMe/memory/thermal/leak), shows session context and pre-freeze CPU-frequency posture. Category analyzers set `SCORE_*`/`*_EVIDENCE` globals and must be called as plain statements, never `$(...)` (subshells discard scores).
-- **`bin/fd-pstore-dump`** — root-owned helper (installed to `/usr/local/bin` by `--install`, sudoers-allowed) that copies root-only pstore panic records into user-owned crash bundles; validates the destination is owned by the invoking user.
-- **`diag-harden.sh`** — blanket hardening via `--fix-all` plus targeted single-variable experiments: `--disable-cpu-boost`/`--enable-cpu-boost`, `--enable-iommu-strict`, `--relax-panic` (inverse of `--panic-on-lockup`, for after the system is proven stable).
+- **`bin/fd-pstore-dump`** — root-owned helper (installed to `/usr/local/bin/fd-pstore-dump` by `--install`, sudoers-allowed) that reads root-only pstore records as root and does every destination write through `setpriv` as the invoking user, so planted symlinks cannot redirect root writes. It accepts one absolute destination argument and validates ownership.
+- **Sudoers:** `sudoers-freeze-diag` pins each privileged command to its exact argument list (dmesg probe and `-w`, the three `journalctl` forms plus `--list-boots`, `tee` of the amdgpu `debug_mask`, the pstore helper). Callers must run `sudo -n <exact command>`; a new privileged call needs a matching sudoers line first.
+- **`diag-harden.sh`** — blanket hardening via `--fix-all` plus targeted single-variable experiments: `--disable-cpu-boost`/`--enable-cpu-boost`, `--enable-iommu-strict`, `--relax-panic` (inverse of `--panic-on-lockup`, for after the system is proven stable). It parses GRUB properly, edits atomically after writing a `.freeze-diag.<timestamp>` backup, and writes sysctl settings to `/etc/sysctl.d/99-zz-freeze-diag.conf`. Env overrides (`FD_GRUB_FILE`, `FD_SYSCTL_FILE`, `FD_SYSCTL_FILE_LEGACY`, `FD_SYSCTL_CONF`, `FD_PROC_SYS`, `FD_PROC_CMDLINE`, `FD_BOOST_PATH`, `FD_BOOST_UNIT`, `FD_BOOST_STATE`, `FD_SYSTEMCTL`, `FD_SUDO`) redirect every path and privileged call, so tests never touch the real system.
 
 ## Coding Conventions
 
 - `set -euo pipefail` on every main script (not in library file)
 - 4-space indent, no tabs
 - `UPPER_CASE` for exported config, `snake_case` for locals and functions
-- Every collector: `flock_instance_guard` → PID file check → `trap "cleanup_pidfile; trap_exit_handler" EXIT TERM INT`
+- Every collector: `flock_instance_guard` → PID file check → `install_collector_traps <stream> <pidfile> [cleanup_fn]` (the EXIT trap cleans up and logs the real exit code; TERM/INT exit 143/130 so the collector truly stops)
+- Collectors are sourceable (the main loop runs only when executed) and expose `*_step` functions (`fast_step`, `gpu_step`, ...) that tests call directly. They intentionally do **not** use `set -e`, so one failed read never kills a collector; use `|| true` or explicit checks.
+- Use the interruptible `fd_sleep` in loops, and close the instance-lock fd (`200>&-`) in long-lived children.
+- Pitfall: `$(<file 2>/dev/null)` does not silence a missing-file error; write `[ -r f ] && v=$(<f)` or `v=$(cat f 2>/dev/null || true)`.
 - I/O: `durable_line()` (dd+dsync) for heartbeat, `fsync_line()` (sync -f) for others
 - Minimize subprocesses: read `/proc` directly, avoid `grep`/`awk`/`sed` in hot loops
 - `|| true` on expected failures, `|| return 1` in functions called without `set -e`
@@ -70,6 +75,10 @@ bash diag-harden.sh --disable-deep-cstates       # Ryzen C-state fix
 bash diag-harden.sh --panic-on-lockup           # sysctl + GRUB panic settings
 bash diag-harden.sh --fix-all                   # Apply all four above
 
+# Tests (hermetic: sudo/systemctl are mocked, the real service is never touched)
+bash tests/run_tests.sh --all           # unit + integration; ends with a `RESULT pass=N fail=N skip=N` line
+bash tests/run_tests.sh --unit --filter <pattern>
+
 # Pre-commit hook (activate once):
 git config core.hooksPath githooks
 
@@ -94,7 +103,7 @@ bash tests/check-sensitive.sh path/to/file # Specific files
 |------|---------|
 | `diag.conf` | All tunables. Never edit while collectors run. Vars exported for child processes. |
 | `lib/lib_common.sh` | Shared library: segment mgmt, fsync, pidfile, flock, session markers |
-| `lib/collector_*.sh` | 6 independent collectors |
+| `lib/collector_*.sh` | 7 independent collectors |
 | `diag-start.sh` | Launcher + installer + supervisor (restarts dead collectors) |
 | `diag-stop.sh` | Clean kill of all collectors + session marker |
 | `diag-analyze.sh` | Post-freeze / live analysis (CLI + interactive TUI) |
