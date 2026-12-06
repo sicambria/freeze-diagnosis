@@ -557,38 +557,6 @@ detect_crashed_sessions() {
     done
 }
 
-# Check for crashed previous sessions (same-boot and cross-boot), oldest first
-mapfile -t CRASHED_SESSIONS < <(detect_crashed_sessions | sort)
-if [ "${#CRASHED_SESSIONS[@]}" -gt 0 ]; then
-    for cs in "${CRASHED_SESSIONS[@]}"; do
-        echo "[$(ts_iso)] diag-start: CRASHED session detected: $cs" >> "$FD_LOGS/diag_events.log"
-        # Mark crashed right away (before the slow background report) so a quick
-        # restart cannot detect and report the same crash a second time.
-        mark_session_crashed "$cs" || true
-    done
-    # 1) Freeze the crash bundle synchronously (bounded), before the collectors
-    #    start and before anything slow or interruptible: the crashed boot's
-    #    journal is out of reach after the next reboot. systemd waits for the
-    #    service's start, so a quick logout cannot lose it. Interruptible by TERM.
-    for cs in "${CRASHED_SESSIONS[@]}"; do
-        if command -v timeout > /dev/null 2>&1; then
-            timeout "${FD_BUNDLE_TIMEOUT:-45}" bash "$SCRIPT_DIR/diag-report.sh" --session "$cs" --bundle-only \
-                >> "$FD_LOGS/diag_events.log" 2>&1 200>&- &
-        else
-            bash "$SCRIPT_DIR/diag-report.sh" --session "$cs" --bundle-only \
-                >> "$FD_LOGS/diag_events.log" 2>&1 200>&- &
-        fi
-        wait "$!" 2>/dev/null || true
-    done
-    # 2) Analysis + notification in the background (don't block startup)
-    (
-        trap - EXIT TERM INT     # the subshell must not run the supervisor's cleanup
-        for cs in "${CRASHED_SESSIONS[@]}"; do
-            bash "$SCRIPT_DIR/diag-report.sh" --session "$cs" --skip-bundle >> "$FD_LOGS/diag_events.log" 2>&1 || true
-        done
-    ) 200>&- &
-fi
-
 # ---- Launch collectors ----
 COLLECTORS=(
     "heartbeat:$FD_LIB/collector_heartbeat.sh"
@@ -622,16 +590,19 @@ launch_collector() {
 reap_orphan_collectors() {
     local entry name pf pid cmd i found=0
     local -a pids=()
-    for entry in "${COLLECTORS[@]}"; do
-        name="${entry%%:*}"
-        pf="$FD_PID_DIR/freeze-diag-$name.pid"
+    local -a pfiles=()
+    for entry in "${COLLECTORS[@]}"; do pfiles+=("$FD_PID_DIR/freeze-diag-${entry%%:*}.pid"); done
+    # Pidfiles of older releases (/tmp, the old XDG location): same checks, own files only
+    mapfile -t -O "${#pfiles[@]}" pfiles < <(fd_legacy_pidfiles)
+    for pf in "${pfiles[@]}"; do
+        name="${pf##*/freeze-diag-}"; name="${name%.pid}"
         [ -f "$pf" ] || continue
         pid=$(cat "$pf" 2>/dev/null || true)
         [[ "$pid" =~ ^[0-9]+$ ]] && [ "$pid" != "$$" ] || continue
         proc_alive "$pid" && [ -O "/proc/$pid" ] || continue
         cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null) || continue
         [[ "$cmd" == *"collector_${name}.sh"* ]] || continue
-        pids+=("$pid")
+        [[ " ${pids[*]:-} " == *" $pid "* ]] || pids+=("$pid")
     done
     for pid in "${pids[@]}"; do
         echo "[$(ts_iso)] diag-start: stopping orphan collector pid=$pid from a previous supervisor" >> "$FD_LOGS/diag_events.log"
@@ -649,7 +620,29 @@ reap_orphan_collectors() {
     done
     return 0
 }
+
+# ---- Crash path ----
+# Order matters: after a freeze the collectors must be recording again within
+# a second or two, yet the crash bundle must still hold the crashed session's
+# complete pre-crash data.
+#   1. mark each crashed session (detected_at is written before anything else)
+#   2. stop orphan collectors (they would keep appending to the old segments)
+#   3. copy the old segments/context/marker/events log into the bundle
+#      (diag-report --segments-only: fast, no sudo)
+#   4. launch the collectors (below)
+#   5. one background job per start adds the journal + pstore (slow, sudo) to
+#      the same bundle, then runs the analysis and notification
+mapfile -t CRASHED_SESSIONS < <(detect_crashed_sessions | sort)
+for cs in "${CRASHED_SESSIONS[@]}"; do
+    echo "[$(ts_iso)] diag-start: CRASHED session detected: $cs" >> "$FD_LOGS/diag_events.log"
+    # Mark crashed right away so a quick restart cannot report the same crash twice.
+    mark_session_crashed "$cs" || true
+done
 reap_orphan_collectors
+for cs in "${CRASHED_SESSIONS[@]}"; do
+    bash "$SCRIPT_DIR/diag-report.sh" --session "$cs" --segments-only \
+        >> "$FD_LOGS/diag_events.log" 2>&1 200>&- || true
+done
 
 # True when another process still holds the collector's instance lock.
 collector_lock_held() {
@@ -674,6 +667,27 @@ for entry in "${COLLECTORS[@]}"; do
 done
 
 echo "[$(ts_iso)] diag-start: all collectors launched (${#CPID[@]} total)" >> "$FD_LOGS/diag_events.log"
+
+# Journal + pstore for the bundle, analysis and notification: slow and
+# privileged, so they run in the background (not waited for, nothing blocks
+# the collectors). Per session, strictly in order: --bundle-only extends the
+# bundle made above (never re-selecting segments), then --skip-bundle.
+if [ "${#CRASHED_SESSIONS[@]}" -gt 0 ]; then
+    (
+        trap - EXIT TERM INT     # the subshell must not run the supervisor's cleanup
+        for cs in "${CRASHED_SESSIONS[@]}"; do
+            if command -v timeout > /dev/null 2>&1; then
+                timeout "${FD_BUNDLE_TIMEOUT:-45}" bash "$SCRIPT_DIR/diag-report.sh" --session "$cs" --bundle-only \
+                    >> "$FD_LOGS/diag_events.log" 2>&1 || true
+            else
+                bash "$SCRIPT_DIR/diag-report.sh" --session "$cs" --bundle-only \
+                    >> "$FD_LOGS/diag_events.log" 2>&1 || true
+            fi
+            bash "$SCRIPT_DIR/diag-report.sh" --session "$cs" --skip-bundle \
+                >> "$FD_LOGS/diag_events.log" 2>&1 || true
+        done
+    ) 200>&- > /dev/null 2>&1 &
+fi
 
 # ---- Monitor children, restart if they die ----
 # Children are tracked by the pids this supervisor launched (their own

@@ -141,6 +141,31 @@ test_stop_kills_collector_and_its_children() {
     test_end
 }
 
+body_legacy_pidfile() {
+    hermetic_setup
+    export FD_LEGACY_PID_DIRS="$TEST_DIR/legacy"
+    mkdir -p "$FD_LEGACY_PID_DIRS"
+    make_collector heartbeat "$BODY_LOOP"
+    spawn_collector heartbeat
+    local pid; pid=$(cat "$FD_PID_DIR/freeze-diag-heartbeat.pid")
+    # As left by an older release: the pidfile lives in the legacy directory
+    mv "$FD_PID_DIR/freeze-diag-heartbeat.pid" "$FD_LEGACY_PID_DIRS/"
+    # A legacy pidfile naming an unrelated live process is left alone
+    sleep 300 & local other=$!
+    echo "$other" > "$FD_LEGACY_PID_DIRS/freeze-diag-fast.pid"
+    run_stop
+    ! pid_alive "$pid"
+    pid_alive "$other"
+    [ ! -f "$FD_LEGACY_PID_DIRS/freeze-diag-heartbeat.pid" ]
+    [ -f "$FD_LEGACY_PID_DIRS/freeze-diag-fast.pid" ]
+    kill "$other" 2>/dev/null || true
+}
+test_stop_handles_legacy_pidfiles() {
+    test_start "stop also stops collectors named by legacy pidfiles (own, validated ones only)"
+    run_body body_legacy_pidfile
+    test_end
+}
+
 body_sigkill_fallback() {
     hermetic_setup
     # Old failure mode: TERM handler deletes the pidfile but keeps running

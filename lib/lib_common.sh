@@ -498,3 +498,24 @@ notify_user() {
         notify-send --urgency="$urgency" --icon=dialog-error "$title" "$body" 2>/dev/null || true
     fi
 }
+
+# ---- Legacy pidfile locations ----
+# Older releases kept pidfiles in /tmp (FD_PID_DIR=/tmp) or in $XDG_RUNTIME_DIR.
+# Supervisors and collectors started by such a release still hold their
+# processes after an upgrade. fd_legacy_pidfiles prints the freeze-diag-*.pid
+# files found in those places (never in FD_PID_DIR itself), and only the ones
+# this user owns; foreign or symlinked pidfiles are ignored.
+# FD_LEGACY_PID_DIRS (colon-separated) overrides the search list.
+fd_legacy_pidfiles() {
+    local d pf
+    local -a dirs=()
+    IFS=: read -r -a dirs <<< "${FD_LEGACY_PID_DIRS-/tmp:${XDG_RUNTIME_DIR:-}}"
+    for d in "${dirs[@]}"; do
+        [ -n "$d" ] && [ -d "$d" ] || continue
+        [ "${d%/}" != "${FD_PID_DIR%/}" ] || continue
+        for pf in "$d"/freeze-diag-*.pid; do
+            if [ -f "$pf" ] && [ ! -L "$pf" ] && [ -O "$pf" ]; then echo "$pf"; fi
+        done
+    done
+    return 0
+}

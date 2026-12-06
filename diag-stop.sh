@@ -53,6 +53,7 @@ is_alive() {
 MAIN_PIDFILE="$FD_PID_DIR/freeze-diag-main.pid"
 MAIN_PID=""
 COLLECTOR_PIDS=()
+LEGACY_MAIN_PIDS=()
 PIDFILES=()
 for pidf in "$FD_PID_DIR"/freeze-diag-*.pid; do
     [ -f "$pidf" ] || continue
@@ -67,12 +68,27 @@ for pidf in "$FD_PID_DIR"/freeze-diag-*.pid; do
     fi
 done
 
+# Pidfiles of older releases (/tmp, the old XDG location): same checks, plus
+# pidfile and process must both belong to this user. Foreign ones are ignored
+# and never deleted.
+while IFS= read -r pidf; do
+    [ -n "$pidf" ] || continue
+    pid=$(cat "$pidf" 2>/dev/null) || continue
+    is_ours "$pid" && [ -O "/proc/$pid" ] || continue
+    PIDFILES+=("$pidf")
+    case "$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)" in
+        *diag-start*) LEGACY_MAIN_PIDS+=("$pid") ;;
+        *) COLLECTOR_PIDS+=("$pid") ;;
+    esac
+done < <(fd_legacy_pidfiles)
+
 # Read session_id from file (written by diag-start.sh)
 SESSION_ID=$(cat "$FD_PID_DIR/freeze-diag-session.id" 2>/dev/null || echo "")
 CURRENT_BOOT=$(current_boot_id)
 
 # ---- 2. TERM: supervisor first (so it stops restarting), then collectors ----
 [ -n "$MAIN_PID" ] && signal_tree TERM "$MAIN_PID"
+for pid in "${LEGACY_MAIN_PIDS[@]}"; do signal_tree TERM "$pid"; done
 for pid in "${COLLECTOR_PIDS[@]}"; do signal_tree TERM "$pid"; done
 
 # ---- 3. Mark the session stopped (atomic rename; only if still "running") ----
@@ -100,7 +116,7 @@ fi
 GRACE_TICKS=$(( ${FD_STOP_GRACE:-3} * 10 ))
 for ((i = 0; i < GRACE_TICKS; i++)); do
     alive=0
-    for pid in $MAIN_PID "${COLLECTOR_PIDS[@]}"; do
+    for pid in $MAIN_PID "${LEGACY_MAIN_PIDS[@]}" "${COLLECTOR_PIDS[@]}"; do
         is_alive "$pid" && alive=1
     done
     [ "$alive" -eq 0 ] && break
@@ -110,7 +126,7 @@ done
 # ---- 5. KILL whatever is left from the saved list (and their trees) ----
 # A survivor's whole tree is killed even if the leader already exited, since
 # sudo/dmesg/journalctl children can outlive it and hold the flock.
-for pid in $MAIN_PID "${COLLECTOR_PIDS[@]}"; do
+for pid in $MAIN_PID "${LEGACY_MAIN_PIDS[@]}" "${COLLECTOR_PIDS[@]}"; do
     signal_tree KILL "$pid"
 done
 

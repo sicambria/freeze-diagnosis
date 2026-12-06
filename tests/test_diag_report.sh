@@ -144,7 +144,9 @@ body_bundle_contents() {
     setup_report sess_1
     # > 800 matching files: the old `sort | head` pipeline died of SIGPIPE here
     touch "$FD_LOGS/context_sess_1.log"
-    local i; for i in $(seq 1 1200); do : > "$FD_LOGS/seg_$i.log"; done
+    local i ts; for i in $(seq 1 1200); do
+        TZ=UTC printf -v ts '%(%Y%m%d_%H%M%S)T' $((1704067200 + i * 600)); : > "$FD_LOGS/fast_$ts.log"
+    done
     bash "$PROJ/diag-report.sh" --session sess_1 > "$TEST_DIR/rep.out" 2>&1
     local b; b=$(bundle_dir)
     assert_eq 300 "$(ls "$b/segments" | wc -l)" "newest 300 segments kept"
@@ -242,10 +244,10 @@ test_unmatched_boot_falls_back_to_previous_boot() {
 body_no_sudo_at_all() {
     setup_report sess_1
     export STUB_SUDO_RC=1 STUB_BOOTS=/nonexistent STUB_BOOTS_RC=1
-    : > "$FD_LOGS/a.log"
+    : > "$FD_LOGS/heartbeat_20990101_000000.log"
     bash "$PROJ/diag-report.sh" --session sess_1 > /dev/null 2>&1
     local b; b=$(bundle_dir)
-    [ -f "$b/MANIFEST.txt" ] && [ -f "$b/segments/a.log" ]
+    [ -f "$b/MANIFEST.txt" ] && [ -f "$b/segments/heartbeat_20990101_000000.log" ]
 }
 test_bundle_still_written_without_privileges() {
     test_start "bundle and manifest are still produced when sudo is unavailable"
@@ -352,14 +354,14 @@ body_post_reboot_excluded() {
     sed -i 's/"started_at": "[^"]*"/"started_at": "2024-01-01T00:00:00+00:00"/' "$s"
     sed -i 's/"pid": 99999999/"status_x": "",\n  "detected_at": "2024-06-01T12:00:00+00:00"/' "$s"
     sed -i 's/"status": "running"/"status": "crashed"/' "$s"
-    : > "$FD_LOGS/pre.log";  touch -d '2024-06-01 11:59:00' "$FD_LOGS/pre.log"
-    : > "$FD_LOGS/post.log"; touch -d '2024-06-01 12:30:00' "$FD_LOGS/post.log"
-    : > "$FD_LOGS/context_other_sess.log"; touch -d '2024-06-01 11:59:30' "$FD_LOGS/context_other_sess.log"
+    : > "$FD_LOGS/heartbeat_20240601_115000.log"
+    : > "$FD_LOGS/heartbeat_20240601_123000.log"
+    : > "$FD_LOGS/context_other_sess_20240601_115930.log"
     bash "$PROJ/diag-report.sh" --session sess_1 > /dev/null 2>&1
     local b; b=$(bundle_dir)
-    [ -f "$b/segments/pre.log" ]
-    [ ! -f "$b/segments/post.log" ]
-    [ ! -f "$b/segments/context_other_sess.log" ]
+    [ -f "$b/segments/heartbeat_20240601_115000.log" ]
+    [ ! -f "$b/segments/heartbeat_20240601_123000.log" ]
+    [ ! -f "$b/segments/context_other_sess_20240601_115930.log" ]
 }
 test_bundle_excludes_post_reboot_segments() {
     test_start "bundle segments are bounded by the crash detection time"
@@ -401,6 +403,59 @@ body_bundle_only_then_skip() {
 test_bundle_only_and_skip_bundle_modes() {
     test_start "--bundle-only builds just the bundle; --skip-bundle reuses it"
     run_body body_bundle_only_then_skip
+    test_end
+}
+
+body_window_selection() {
+    setup_report sess_1
+    local s="$FD_LOGS/sessions/sess_1.session"
+    sed -i -e 's/"started_at": "[^"]*"/"started_at": "2024-06-01T11:00:00+00:00"/' \
+        -e 's/"status": "running"/"status": "crashed"/' \
+        -e 's/"pid": 99999999/"detected_at": "2024-06-01T12:05:00+00:00"/' "$s"
+    local n
+    # window 12:00-12:10 holds the death: newest mtime (appended after detection)
+    for n in 100000 105000 120000 121000; do echo "x $n" > "$FD_LOGS/heartbeat_20240601_$n.log"; done
+    touch -d '2024-06-01 10:00:00' "$FD_LOGS/heartbeat_20240601_100000.log"
+    echo "supervisor line" > "$FD_LOGS/diag_events.log"      # mtime = now, after detection
+    bash "$PROJ/diag-report.sh" --session sess_1 --segments-only > "$TEST_DIR/rep.out" 2>&1
+    local b; b=$(bundle_dir)
+    [ -f "$b/segments/heartbeat_20240601_120000.log" ]       # last window kept despite its mtime
+    [ -f "$b/segments/heartbeat_20240601_105000.log" ]       # window ends exactly at session start
+    [ ! -e "$b/segments/heartbeat_20240601_100000.log" ]     # window ended before the session
+    [ ! -e "$b/segments/heartbeat_20240601_121000.log" ]     # window started after detection
+    assert_contains "$(cat "$b/diag_events.log")" "supervisor line"
+}
+test_segments_selected_by_window_not_mtime() {
+    test_start "segments are chosen by the window in their name; diag_events.log is always bundled"
+    run_body body_window_selection
+    test_end
+}
+
+body_two_phase_one_bundle() {
+    setup_report sess_1
+    echo "heartbeat line" > "$FD_LOGS/heartbeat_20990101_000000.log"
+    bash "$PROJ/diag-report.sh" --session sess_1 --segments-only > /dev/null 2>&1
+    assert_eq 1 "$(ls -d "$FD_ARCHIVE"/crash_* | wc -l)"
+    ! grep -q sudo "$CALLS"                                  # phase 1 never needs privileges
+    local b; b=$(bundle_dir)
+    assert_contains "$(cat "$b/MANIFEST.txt")" "segments-only"
+    [ ! -e "$b/journal-prev-boot-tail.txt" ]
+    # the new session appends later: phase 2 must not re-select segments
+    echo "new session" >> "$FD_LOGS/heartbeat_20990101_000000.log"
+    echo "late" > "$FD_LOGS/fast_20990101_000000.log"
+    bash "$PROJ/diag-report.sh" --session sess_1 --bundle-only > /dev/null 2>&1
+    assert_eq 1 "$(ls -d "$FD_ARCHIVE"/crash_* | wc -l)" "no duplicate bundle"
+    assert_not_contains "$(cat "$b/segments/heartbeat_20990101_000000.log")" "new session"
+    [ ! -e "$b/segments/fast_20990101_000000.log" ]
+    assert_contains "$(cat "$b/journal-prev-boot-faults.txt")" "Oops"
+    assert_contains "$(cat "$b/MANIFEST.txt")" "bundle phase:       complete"
+    assert_eq 1 "$(grep -c 'journalctl -b -1' "$CALLS")" "the journal is read in a single pass"
+    bash "$PROJ/diag-report.sh" --session sess_1 --skip-bundle > /dev/null 2>&1
+    assert_eq 1 "$(ls -d "$FD_ARCHIVE"/crash_* | wc -l)" "skip-bundle reuses it"
+}
+test_segments_only_then_bundle_only_make_one_bundle() {
+    test_start "--segments-only then --bundle-only complete a single bundle"
+    run_body body_two_phase_one_bundle
     test_end
 }
 

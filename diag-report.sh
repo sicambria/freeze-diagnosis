@@ -2,15 +2,23 @@
 # diag-report.sh — auto-run crash summary at login
 # This is called by diag-start.sh when a crashed session is detected.
 # Usage: diag-report.sh --session <session_id> | --boot <boot_id> [--quiet]
-#                       [--mark-crashed] [--bundle-only | --skip-bundle]
+#                       [--mark-crashed]
+#                       [--segments-only | --bundle-only | --skip-bundle]
 # Freezes the crash bundle first (the evidence that cannot be re-read later),
 # then generates a quick summary and sends a desktop notification.
-#   --mark-crashed  flag the session "crashed" if it is still "running"
-#                   (diag-start's crash path only; a manual run never relabels
-#                   a live session)
-#   --bundle-only   build the crash bundle and stop (no analysis, no notice)
-#   --skip-bundle   reuse the newest existing bundle for the session (the
-#                   bundle is built when none exists)
+#   --mark-crashed   flag the session "crashed" if it is still "running"
+#                    (a manual run never relabels a live session; diag-start
+#                    marks sessions itself)
+#   --segments-only  phase 1 of diag-start's crash path: create the bundle and
+#                    copy the pre-crash segments, context, session marker and
+#                    diag_events.log. Fast, no sudo, no analysis. Run it before
+#                    the new collectors start.
+#   --bundle-only    phase 2: add the previous-boot journal and pstore records
+#                    to the bundle made by --segments-only (never re-selecting
+#                    segments) and stop (no analysis, no notice). Builds the
+#                    whole bundle when no pending one exists.
+#   --skip-bundle    reuse the newest existing bundle for the session (the
+#                    bundle is built when none exists), then analyse + notify
 
 set -euo pipefail
 
@@ -22,7 +30,7 @@ SESSION_ID=""
 BOOT_ID=""
 QUIET=false
 MARK_CRASHED=false
-BUNDLE_MODE="full"      # full | only | skip
+BUNDLE_MODE="full"      # full | segments | only | skip
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -30,9 +38,10 @@ while [ $# -gt 0 ]; do
         --boot) BOOT_ID="${2:-}"; shift 2 || shift ;;
         --quiet) QUIET=true; shift ;;
         --mark-crashed) MARK_CRASHED=true; shift ;;
+        --segments-only) BUNDLE_MODE="segments"; shift ;;
         --bundle-only) BUNDLE_MODE="only"; shift ;;
         --skip-bundle) BUNDLE_MODE="skip"; shift ;;
-        *) echo "Usage: diag-report.sh --session <session_id> | --boot <boot_id> [--quiet] [--mark-crashed] [--bundle-only | --skip-bundle]"; exit 1 ;;
+        *) echo "Usage: diag-report.sh --session <session_id> | --boot <boot_id> [--quiet] [--mark-crashed] [--segments-only | --bundle-only | --skip-bundle]"; exit 1 ;;
     esac
 done
 
@@ -80,38 +89,86 @@ fi
 
 # ---- Preserve a crash bundle in archive/ (never pruned) ----
 # Everything a later RCA needs, frozen at detection time: the crashed
-# session's pre-crash segments + context snapshot, the crashed boot's
-# journal tail and kernel-fault lines, pstore records, and the report.
-preserve_crash_bundle() {
-    local id="${SESSION_ID:-$BOOT_ID}"
+# session's pre-crash segments + context snapshot + supervisor event log, the
+# crashed boot's journal tail and kernel-fault lines, pstore records, and the
+# report. Built in two phases so the collectors can restart in between:
+#   bundle_snapshot        fast and sudo-free (segments, context, marker, events)
+#   bundle_journal_pstore  slow and privileged (journal, pstore)
+BUNDLE_DIR=""
+BUNDLE_NOTE=""
+BUNDLE_PHASE_PENDING="segments-only (journal and pstore pending)"
+
+bundle_new_dir() {
+    local id="${SESSION_ID:-$BOOT_ID}" n=0
     local bundle="$FD_ARCHIVE/crash_${id}_$(ts_dt)"
-    local n=0
     while [ -e "$bundle" ]; do n=$((n + 1)); bundle="$FD_ARCHIVE/crash_${id}_$(ts_dt)_$n"; done
     mkdir -p "$bundle/segments"
     BUNDLE_DIR="$bundle"
+}
 
-    # Pre-crash segments: written since the crashed session started and no
-    # later than its detection (so post-reboot segments and the new session's
-    # data stay out), newest 300 files (the hours right before death matter;
-    # a multi-day session must not balloon the bundle). Context snapshots are
-    # per session: only the crashed session's own one is copied below.
-    local since="$STARTED_AT" until_t="$DETECTED_AT" f
-    local -a files=() bound=()
-    [ -n "$since" ] && [ "$since" != "unknown" ] || since="2 hours ago"
-    if [ -n "$until_t" ] && [ "$until_t" != "unknown" ]; then
-        bound=(! -newermt "$until_t")
+# Segment selection is by the window encoded in the UTC file name
+# (<stream>_YYYYMMDD_HHMMSS.log), never by mtime: a new session that starts in
+# the same window appends to the crashed session's last file and bumps its
+# mtime. A segment belongs to the crashed session when its window started no
+# later than detection and ends no earlier than the session start.
+bundle_snapshot() {
+    local id="${SESSION_ID:-$BOOT_ID}" bundle="$BUNDLE_DIR"
+    local start_epoch="" det_epoch="" up="" stream w low lows="" f
+    local -A win=([heartbeat]="${FD_HEARTBEAT_SEGMENT:-600}" [fast]="${FD_FAST_SEGMENT:-600}"
+        [gpu]="${FD_GPU_SEGMENT:-600}" [cpu]="${FD_CPU_SEGMENT:-600}"
+        [watchdog]="${FD_WATCHDOG_SEGMENT:-600}" [dmesg]="${FD_DMESG_SEGMENT:-900}"
+        [detailed]="${FD_DETAILED_SEGMENT:-3600}" ["*"]=3600)
+    local -a files=()
+    if [ "$STARTED_AT" != "unknown" ]; then start_epoch=$(date -d "$STARTED_AT" +%s 2>/dev/null) || start_epoch=""; fi
+    [ -n "$start_epoch" ] || start_epoch=$(( $(ts_epoch) - 7200 ))
+    if [ -n "$DETECTED_AT" ] && [ "$DETECTED_AT" != "unknown" ]; then
+        det_epoch=$(date -d "$DETECTED_AT" +%s 2>/dev/null) || det_epoch=""
     fi
-    # sed (not head) consumes all input, so sort never dies of SIGPIPE under pipefail
-    mapfile -t files < <(find "$FD_LOGS" -maxdepth 1 -name '*.log' ! -name 'context_*' \
-        -newermt "$since" "${bound[@]}" \
-        -printf '%T@ %p\n' 2>/dev/null | sort -rn | sed -n '1,300p' | cut -d' ' -f2-) || true
+    [ -z "$det_epoch" ] || TZ=UTC printf -v up '%(%Y%m%d_%H%M%S)T' "$det_epoch"
+    for stream in "${!win[@]}"; do
+        w="${win[$stream]}"
+        TZ=UTC printf -v low '%(%Y%m%d_%H%M%S)T' $((start_epoch - w))
+        lows+="$stream=$low "
+    done
+    # One find + one awk; sort/sed (not head) consume all input, so no SIGPIPE
+    # under pipefail. Newest 300 files: a multi-day session must not balloon
+    # the bundle. context_* and diag_events.log are handled explicitly below.
+    mapfile -t files < <(find "$FD_LOGS" -maxdepth 1 -name '*_????????_??????.log' ! -name 'context_*' \
+        -printf '%f\n' 2>/dev/null | awk -v lows="$lows" -v up="$up" '
+        BEGIN { n = split(lows, a, " "); for (i = 1; i <= n; i++) { split(a[i], kv, "="); low[kv[1]] = kv[2] } }
+        { len = length($0); ts = substr($0, len - 18, 15); st = substr($0, 1, len - 20)
+          lo = (st in low) ? low[st] : low["*"]
+          if (ts >= lo && (up == "" || ts <= up)) print ts, $0 }' | sort -r | sed -n '1,300p' | cut -d' ' -f2-) || true
     for f in "${files[@]}"; do
-        cp -p "$f" "$bundle/segments/" 2>/dev/null || true
+        cp -p "$FD_LOGS/$f" "$bundle/segments/" 2>/dev/null || true
     done
 
+    # Supervisor history (collector deaths, restarts, degraded capture)
+    tail -n 5000 "$FD_LOGS/diag_events.log" > "$bundle/diag_events.log" 2>/dev/null || true
     # Context snapshot of the crashed session (kernel/BIOS/boost posture)
     cp -p "$FD_LOGS/context_${id}.log" "$bundle/" 2>/dev/null || true
+    # The session marker (the analysis report is attached once it exists)
+    [ -z "$SESSION_FILE" ] || cp -p "$SESSION_FILE" "$bundle/" 2>/dev/null || true
+}
 
+bundle_manifest() {   # <phase text>
+    local id="${SESSION_ID:-$BOOT_ID}" m="$BUNDLE_DIR/MANIFEST.txt" created=""
+    [ ! -f "$m" ] || created=$(sed -n 's/^bundle created: *//p' "$m")
+    {
+        echo "crash bundle for session: $id"
+        echo "session started_at: $STARTED_AT"
+        echo "crashed boot_id:    ${CRASH_BOOT:-unknown}"
+        echo "bundle created:     ${created:-$(ts_iso)}"
+        echo "created by boot:    $(current_boot_id)"
+        [ -z "$BUNDLE_NOTE" ] || echo "journal note:       $BUNDLE_NOTE"
+        echo "bundle phase:       $1"
+    } > "$m.tmp.$$"
+    mv -f "$m.tmp.$$" "$m"
+    sync_file "$m"
+}
+
+bundle_journal_pstore() {
+    local bundle="$BUNDLE_DIR"
     # Journal of the crashed boot. Only the pinned sudoers commands are used
     # (`-b -1`, `--list-boots`); tail/grep happen in the pipeline. No probing
     # with unrelated commands: each call simply tolerates failure.
@@ -140,12 +197,21 @@ preserve_crash_bundle() {
         *)  note="crashed boot is at journal offset $offset; only -1 is readable via the pinned sudoers rule" ;;
     esac
     if [ -z "$note" ]; then
-        { sudo -n /usr/bin/journalctl -b -1 -o short-precise --no-pager 2>/dev/null || true; } | \
-            tail -n 800 > "$bundle/journal-prev-boot-tail.txt" || true
-        { sudo -n /usr/bin/journalctl -b -1 -o short-precise --no-pager 2>/dev/null || true; } | \
-            { grep -aE 'BUG:|Oops|general protection|soft lockup|hung task|double fault|stack guard|invalid opcode|machine check|MCE|segfault|amdgpu.*(ERROR|timeout|reset|fault)|RIP: 0010' || true; } | \
-            tail -n 2000 > "$bundle/journal-prev-boot-faults.txt" || true
+        # One pass over the journal: the tail and the fault filter read the same
+        # stream (through a FIFO), so a timeout cannot leave the faults file short.
+        local fifo="$FD_PID_DIR/freeze-diag-journal.$$.fifo" fpid=""
+        mkfifo "$fifo" 2>/dev/null || { fifo="$bundle/.journal.$$.fifo"; mkfifo "$fifo" 2>/dev/null || fifo=""; }
+        if [ -n "$fifo" ]; then
+            { { grep -aE 'BUG:|Oops|general protection|soft lockup|hung task|double fault|stack guard|invalid opcode|machine check|MCE|segfault|amdgpu.*(ERROR|timeout|reset|fault)|RIP: 0010' || true; } | \
+                tail -n 2000 > "$bundle/journal-prev-boot-faults.txt"; } < "$fifo" &
+            fpid=$!
+            { sudo -n /usr/bin/journalctl -b -1 -o short-precise --no-pager 2>/dev/null || true; } | \
+                tee "$fifo" | tail -n 800 > "$bundle/journal-prev-boot-tail.txt" || true
+            wait "$fpid" 2>/dev/null || true
+            rm -f "$fifo"
+        fi
     fi
+    BUNDLE_NOTE="$note"
 
     # Kernel panic records (root-only; via the installed helper)
     local pstore_bin="/usr/local/bin/fd-pstore-dump"
@@ -155,39 +221,45 @@ preserve_crash_bundle() {
         ls -la /var/lib/systemd/pstore /sys/fs/pstore \
             > "$bundle/pstore-listing-unprivileged.txt" 2>/dev/null || true
     fi
-
-    # The session marker (the analysis report is attached once it exists)
-    [ -z "$SESSION_FILE" ] || cp -p "$SESSION_FILE" "$bundle/" 2>/dev/null || true
-
-    {
-        echo "crash bundle for session: $id"
-        echo "session started_at: $STARTED_AT"
-        echo "crashed boot_id:    ${CRASH_BOOT:-unknown}"
-        echo "bundle created:     $(ts_iso)"
-        echo "created by boot:    $(current_boot_id)"
-        [ -z "$note" ] || echo "journal note:       $note"
-    } > "$bundle/MANIFEST.txt"
-    sync_file "$bundle/MANIFEST.txt"
-
-    echo "diag-report: crash bundle -> $bundle" >> "$FD_LOGS/diag_events.log"
 }
-BUNDLE_DIR=""
+
 # ---- 1. The crash bundle FIRST: it holds what cannot be re-read later ----
 # (the crashed boot's journal sits at -2 after the next reboot, out of reach
 # of the pinned sudoers rule) and must not wait for the analysis or for the
-# notification daemon, so a logout or service stop cannot cost us the bundle.
-if [ "$BUNDLE_MODE" = "skip" ]; then
-    # Newest existing bundle for this session (names sort by timestamp)
+# notification daemon.
+newest_bundle() {   # [required phase text]
+    local d b=""
     for d in "$FD_ARCHIVE/crash_${SESSION_ID:-$BOOT_ID}_"*; do
-        [ -d "$d" ] && BUNDLE_DIR="$d"
+        [ -d "$d" ] || continue
+        if [ -n "${1:-}" ]; then grep -qF "bundle phase:       $1" "$d/MANIFEST.txt" 2>/dev/null || continue; fi
+        b="$d"
     done
-fi
-if [ "$BUNDLE_MODE" != "skip" ] || [ -z "$BUNDLE_DIR" ]; then
-    preserve_crash_bundle
-fi
-if [ "$BUNDLE_MODE" = "only" ]; then
-    echo "diag-report: crash bundle ready (analysis deferred)" >> "$FD_LOGS/diag_events.log"
-    exit 0
+    echo "$b"
+}
+case "$BUNDLE_MODE" in
+    segments)
+        bundle_new_dir
+        bundle_snapshot
+        bundle_manifest "$BUNDLE_PHASE_PENDING"
+        echo "diag-report: crash bundle (segments) -> $BUNDLE_DIR" >> "$FD_LOGS/diag_events.log"
+        exit 0 ;;
+    only)
+        BUNDLE_DIR=$(newest_bundle "$BUNDLE_PHASE_PENDING")
+        if [ -n "$BUNDLE_DIR" ]; then
+            bundle_journal_pstore
+        else
+            bundle_new_dir; bundle_snapshot; bundle_journal_pstore
+        fi
+        bundle_manifest "complete"
+        echo "diag-report: crash bundle ready (analysis deferred) -> $BUNDLE_DIR" >> "$FD_LOGS/diag_events.log"
+        exit 0 ;;
+    skip)
+        BUNDLE_DIR=$(newest_bundle) ;;
+esac
+if [ -z "$BUNDLE_DIR" ]; then
+    bundle_new_dir; bundle_snapshot; bundle_journal_pstore
+    bundle_manifest "complete"
+    echo "diag-report: crash bundle -> $BUNDLE_DIR" >> "$FD_LOGS/diag_events.log"
 fi
 
 # Generate quick analysis

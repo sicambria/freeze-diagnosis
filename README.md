@@ -111,13 +111,13 @@ Each boot creates a session marker at `logs/sessions/<boot_id>.session`:
 ```
 
 On clean shutdown (`diag-stop.sh`): `status` → `stopped`.
-On next boot, if the previous session is still `running`: `status` → `crashed`, and `diag-report.sh` auto-generates a summary notification.
+On next boot, if the previous session is still `running`: `diag-start.sh` sets `status` → `crashed` (with `detected_at`), stops orphan collectors, and copies the crashed session's segments, context, session marker and `diag_events.log` into `archive/crash_<session>_<ts>/` (`diag-report.sh --segments-only`: fast, no sudo). Only then do the collectors start, so recording resumes within a second or two. A background job then adds the previous-boot journal and pstore records to the same bundle (`--bundle-only`, limited by `FD_BUNDLE_TIMEOUT`), runs the analysis and sends a notification (`--skip-bundle`). Running `diag-report.sh --session <id>` by hand builds a bundle, analysis and notification but never marks a session crashed unless `--mark-crashed` is given.
 
 ### Rotation & Space
 
 - Each collector writes to timestamped segment files (10–60 minute segments); names use UTC, e.g. `fast_20260609_123000.log`.
-- Segments older than 2 hours are auto-deleted.
-- Total `logs/` directory hard-capped at **100 MB** — well under your 500 MB/hr budget (actual usage: ~7 MB/hr).
+- Segments older than 90 days (`FD_RETENTION_MINUTES`) are auto-deleted.
+- Total `logs/` directory hard-capped at **5000 MB** (`FD_MAX_DISK_MB`; actual usage: ~7 MB/hr). Pruning runs at most once per `FD_PRUNE_INTERVAL` seconds.
 - Before any write, space is checked; oldest files are pruned if the cap is exceeded.
 
 ---
@@ -346,11 +346,15 @@ All tunables in `diag.conf`:
 | `FD_GPU_INTERVAL` | 5 | GPU metrics interval |
 | `FD_WATCHDOG_INTERVAL` | 10 | Process watchdog interval |
 | `FD_DETAILED_INTERVAL` | 60 | Detailed snapshot interval |
-| `FD_RETENTION_MINUTES` | 120 | Keep log segments for 2 hours |
-| `FD_MAX_DISK_MB` | 100 | Hard cap on `logs/` directory |
+| `FD_RETENTION_MINUTES` | 129600 | Keep log segments for 90 days |
+| `FD_MAX_DISK_MB` | 5000 | Hard cap on `logs/` directory |
+| `FD_PRUNE_INTERVAL` | 600 | Seconds between retention/size prune runs |
+| `FD_BUNDLE_TIMEOUT` | 45 | Seconds allowed for the background journal + pstore phase of a crash bundle (`--bundle-only`) |
 | `FD_AMDGPU_DEBUG_MASK` | 1 | amdgpu debug verbosity (0=off, 1=INFO, 4=VM, 0x10=RING) |
 | `FD_PID_DIR` | `/run/user/<uid>` | PID/lock directory, the same however the tool is launched (mode 0700; falls back to `/tmp/freeze-diag-<uid>`) |
 | `FD_DMESG_PROBE_CMD` | pinned `sudo -n dmesg ...` | Command the dmesg collector runs to check that privileged capture works; override in tests |
+| `FD_PSTORE_DIRS` | `/var/lib/systemd/pstore /sys/fs/pstore` | Space-separated pstore directories the analyzer reads; override in tests |
+| `FD_GRUB_DROPIN_DIR` | `/etc/default/grub.d` | GRUB drop-in directory used by `diag-harden.sh`; override (with `FD_GRUB_FILE`) in tests |
 | `FD_TARGETS` | `"opencode kilo"` | Space-separated pgrep patterns for process watchdog |
 
 To increase dmesg verbosity for GPU hang diagnosis:
@@ -373,7 +377,7 @@ amdgpu.debug_mask=0x10
 ├── diag-start.sh                     # Entry point: --install, --uninstall, or launch
 ├── diag-stop.sh                      # Clean shutdown
 ├── diag-analyze.sh                   # Post-freeze / live analysis (CLI + interactive)
-├── diag-report.sh                    # Auto-run crash notification at login
+├── diag-report.sh                    # Crash bundle (segments, journal, pstore), summary and notification
 ├── freeze-diag.service               # systemd user unit
 ├── sudoers-freeze-diag               # /etc/sudoers.d/ drop-in template
 ├── lib/
@@ -542,7 +546,7 @@ fs.inotify.max_user_watches = 524288
 - **Can't log through NVMe failure** — if the NVMe drive is the cause of the freeze, the last few writes may not reach disk. The heartbeat interval is 1 second; worst case you lose < 1 second of data.
 - **ext4 only tested** — behavior on btrfs (CoW), zfs, or NFS is unknown.
 - **AMD GPU primarily** — the GPU collector targets AMD's sysfs layout. NVIDIA and Intel GPUs have different paths (minor config changes needed).
-- **No long-term analytics** — this is a diagnostic tool, not a monitoring dashboard. Logs are kept for 2 hours by default.
+- **No long-term analytics** — this is a diagnostic tool, not a monitoring dashboard. Logs are kept for 90 days by default.
 
 ---
 

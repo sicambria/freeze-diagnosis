@@ -30,7 +30,7 @@ case "$*" in
     "-k") exit 0 ;;
     "cmp "*) exit 1 ;;
     "-n /usr/bin/journalctl --list-boots --no-pager") [ -f "${STUB_BOOTS:-}" ] && cat "$STUB_BOOTS"; exit "${STUB_BOOTS_RC:-0}" ;;
-    "-n /usr/bin/journalctl -b -1 -o short-precise --no-pager") [ -f "${STUB_JOURNAL:-}" ] && cat "$STUB_JOURNAL"; exit 0 ;;
+    "-n /usr/bin/journalctl -b -1 -o short-precise --no-pager") [ -z "${STUB_JOURNAL_SLEEP:-}" ] || sleep "$STUB_JOURNAL_SLEEP"; [ -f "${STUB_JOURNAL:-}" ] && cat "$STUB_JOURNAL"; exit 0 ;;
 esac
 if [ "$1" = install ] && [ "$#" = 9 ]; then
     case "$9" in *.freeze-diag.new) cp "$8" "$TEST_DIR/staged_sudoers" ;; esac
@@ -274,6 +274,88 @@ body_live_supervisor_not_crashed() {
 test_live_diag_start_session_is_not_reported() {
     test_start "a same-boot session whose diag-start is alive is left alone"
     run_body body_live_supervisor_not_crashed
+    test_end
+}
+
+# ── crash path ordering ───────────────────────────────────────
+
+# a real diag-report with a quick analysis stub and a slow journalctl
+crash_path_setup() {
+    hermetic_setup
+    printf '#!/bin/bash\nout=""\nwhile [ $# -gt 0 ]; do [ "$1" = --output ] && out="$2"; shift; done\necho REPORT > "$out"\n' > "$PROJ/diag-analyze.sh"
+    export STUB_JOURNAL="$TEST_DIR/journal.txt"
+    printf 'kernel: Oops: 0000\nline\n' > "$STUB_JOURNAL"
+    write_marker "crashed_777" running "otherboot-not-this-boot" 99999999
+}
+first_bundle() { ls -d "$FD_ARCHIVE"/crash_crashed_777_* 2>/dev/null | head -1; }
+
+body_recording_before_journal() {
+    crash_path_setup
+    export STUB_JOURNAL_SLEEP=3
+    make_collector heartbeat 'touch "'"$FD_LOGS"'/heartbeat_alive"; '"$BODY_LOOP"
+    start_supervisor
+    wait_for '[ -f "$FD_LOGS/heartbeat_alive" ]' 30        # within 3 s, long before the journal read ends
+    local b; b=$(first_bundle)
+    [ -n "$b" ]
+    assert_contains "$(cat "$b/MANIFEST.txt")" "segments-only"
+    assert_not_contains "$(cat "$b/MANIFEST.txt")" "bundle phase:       complete" "journal still being read"
+    wait_for 'grep -q "bundle phase:       complete" "$(ls -d "$FD_ARCHIVE"/crash_crashed_777_*)/MANIFEST.txt"' 100
+    assert_contains "$(cat "$b/journal-prev-boot-faults.txt")" "Oops"
+    assert_eq 1 "$(ls -d "$FD_ARCHIVE"/crash_crashed_777_* | wc -l)" "one bundle only"
+    wait_for 'ls "$FD_REPORTS"/crash_crashed_777_*.txt' 50
+    kill -TERM "$SUP_PID"; wait "$SUP_PID" || true
+}
+test_collectors_record_before_bundle_journal_phase_completes() {
+    test_start "collectors start recording while the bundle's journal phase is still running"
+    run_body body_recording_before_journal
+    test_end
+}
+
+body_same_window_segment() {
+    crash_path_setup
+    local win seg
+    TZ=UTC printf -v win '%(%Y%m%d_%H%M%S)T' $(( $(date +%s) / 600 * 600 ))
+    seg="$FD_LOGS/heartbeat_$win.log"
+    echo "PRE-CRASH LINE" > "$seg"
+    echo "old event" > "$FD_LOGS/diag_events.log"
+    # the new session's collector appends to the very same window file at once
+    make_collector heartbeat 'echo NEW-SESSION-LINE >> "'"$seg"'"; '"$BODY_LOOP"
+    start_supervisor
+    wait_for 'grep -q NEW-SESSION-LINE "'"$seg"'"' 30
+    wait_for 'grep -q "bundle phase:       complete" "$(ls -d "$FD_ARCHIVE"/crash_crashed_777_*)/MANIFEST.txt"' 100
+    local b; b=$(first_bundle)
+    assert_contains "$(cat "$b/segments/heartbeat_$win.log")" "PRE-CRASH LINE"
+    assert_not_contains "$(cat "$b/segments/heartbeat_$win.log")" "NEW-SESSION-LINE" "copied before the new collectors started"
+    assert_contains "$(cat "$b/diag_events.log")" "old event"
+    assert_contains "$(cat "$b/diag_events.log")" "CRASHED session detected: crashed_777"
+    kill -TERM "$SUP_PID"; wait "$SUP_PID" || true
+}
+test_last_same_window_segment_is_bundled() {
+    test_start "the crashed session's last segment is bundled although the new session appends to it"
+    run_body body_same_window_segment
+    test_end
+}
+
+body_legacy_orphan() {
+    hermetic_setup
+    export FD_LEGACY_PID_DIRS="$TEST_DIR/legacy"
+    mkdir -p "$FD_LEGACY_PID_DIRS" "$FD_PID_DIR"; chmod 700 "$FD_PID_DIR"
+    make_collector heartbeat 'exec 200>"'"$FD_PID_DIR"'/freeze-diag-heartbeat.lock"; flock -n 200 || exit 0
+trap "exit 0" TERM; while :; do sleep 0.2; done'
+    setsid bash "$FD_LIB/collector_heartbeat.sh" 200>&- > /dev/null 2>&1 &
+    wait_for '[ -s "$FD_PID_DIR/freeze-diag-heartbeat.pid" ]'
+    local orphan; orphan=$(cat "$FD_PID_DIR/freeze-diag-heartbeat.pid")
+    mv "$FD_PID_DIR/freeze-diag-heartbeat.pid" "$FD_LEGACY_PID_DIRS/"   # only a legacy pidfile names it
+    start_supervisor
+    wait_for '! pid_alive '"$orphan"
+    wait_for '[ -s "$FD_PID_DIR/freeze-diag-heartbeat.pid" ]'
+    assert_contains "$(cat "$FD_LOGS/diag_events.log")" "stopping orphan collector pid=$orphan"
+    [ -f "$FD_LEGACY_PID_DIRS/freeze-diag-heartbeat.pid" ]      # never deleted by the supervisor
+    kill -TERM "$SUP_PID"; wait "$SUP_PID" || true
+}
+test_new_supervisor_reaps_orphan_named_by_legacy_pidfile() {
+    test_start "an orphan collector known only from a legacy pidfile is reaped"
+    run_body body_legacy_orphan
     test_end
 }
 
