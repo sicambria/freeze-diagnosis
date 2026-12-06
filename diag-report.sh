@@ -167,6 +167,10 @@ bundle_manifest() {   # <phase text>
     sync_file "$m"
 }
 
+# Real machine-check / EDAC evidence only (routine boot lines such as
+# "EDAC MC: Ver" or "MCE: In-kernel MCE decoding enabled" must not match).
+MCE_PATTERN='\[Hardware Error\]|[Mm]achine [Cc]heck|EDAC [A-Za-z0-9_]+: .*\<[CU]E\>|Memory failure:|Deferred error'
+
 bundle_journal_pstore() {
     local bundle="$BUNDLE_DIR"
     # Journal of the crashed boot. Only the pinned sudoers commands are used
@@ -196,6 +200,23 @@ bundle_journal_pstore() {
             fi ;;
         *)  note="crashed boot is at journal offset $offset; only -1 is readable via the pinned sudoers rule" ;;
     esac
+    # The new boot's kernel log describes the crashed boot only when that is
+    # the previous one. Read it BEFORE the slow previous-boot journal pass so
+    # FD_BUNDLE_TIMEOUT cannot starve it. Two things live in it:
+    #  - AMD reset reason (thermal trip, power button, CPU shutdown, ...)
+    #  - machine-check / EDAC lines: CPU error registers can survive the reset
+    #    and are reported early in the next boot.
+    # A failed read writes neither file ("not checked"); an empty
+    # mce-next-boot.txt means "checked, none found".
+    if [ "$offset" = "-1" ]; then
+        local klog=""
+        if klog=$(sudo -n /usr/bin/journalctl -k -b 0 -o short-iso --no-pager 2>/dev/null); then
+            { grep -a -m1 'Previous system reset reason' || true; } <<< "$klog" > "$bundle/reset-reason.txt"
+            [ -s "$bundle/reset-reason.txt" ] || rm -f "$bundle/reset-reason.txt"
+            { grep -aE "$MCE_PATTERN" || true; } <<< "$klog" | tail -n 200 > "$bundle/mce-next-boot.txt.tmp"
+            mv -f "$bundle/mce-next-boot.txt.tmp" "$bundle/mce-next-boot.txt"
+        fi
+    fi
     if [ -z "$note" ]; then
         # One pass over the journal: the tail and the fault filter read the same
         # stream (through a FIFO), so a timeout cannot leave the faults file short.
@@ -212,15 +233,6 @@ bundle_journal_pstore() {
         fi
     fi
     BUNDLE_NOTE="$note"
-
-    # AMD platforms report why the previous boot ended (thermal trip, power
-    # button, CPU shutdown, sync flood, ...) early in the next boot's kernel
-    # log. It describes the crashed boot only when that is the previous one.
-    if [ "$offset" = "-1" ]; then
-        { sudo -n /usr/bin/journalctl -k -b 0 -o short-iso --no-pager 2>/dev/null || true; } | \
-            { grep -a -m1 'Previous system reset reason' || true; } > "$bundle/reset-reason.txt"
-        [ -s "$bundle/reset-reason.txt" ] || rm -f "$bundle/reset-reason.txt"
-    fi
 
     # Kernel panic records (root-only; via the installed helper)
     local pstore_bin="/usr/local/bin/fd-pstore-dump"

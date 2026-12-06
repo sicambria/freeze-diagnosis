@@ -399,6 +399,8 @@ PROCESS_TRIGGER=""
 KERNEL_EVIDENCE=""
 PSTORE_INFO=""
 CPU_FREQ_INFO=""
+POWER_INFO=""
+MCE_NEXT_BOOT=""   # "" = not checked, "none" = checked and clean, else the lines
 CONTEXT_INFO=""
 THERMAL_INFO=""
 CONTEXT_NOTE=""
@@ -410,7 +412,7 @@ reset_analysis_state() {
     SCORE_GPU=0; SCORE_OOM=0; SCORE_NVME=0; SCORE_MEM=0
     SCORE_THERMAL=0; SCORE_LEAK=0; SCORE_KERNEL=0
     GPU_POWER_ANOMALY=0; PROCESS_TRIGGER=""
-    KERNEL_EVIDENCE=""; PSTORE_INFO=""; CPU_FREQ_INFO=""; CONTEXT_INFO=""
+    KERNEL_EVIDENCE=""; PSTORE_INFO=""; CPU_FREQ_INFO=""; CONTEXT_INFO=""; MCE_NEXT_BOOT=""; POWER_INFO=""
     THERMAL_INFO=""; CONTEXT_NOTE=""
     GPU_EVIDENCE=""; OOM_EVIDENCE=""; NVME_EVIDENCE=""
 }
@@ -455,6 +457,28 @@ reset_reason_info() {
     done
 }
 
+# Machine-check / EDAC lines the NEXT boot reported about the crashed one (CPU
+# error registers can survive the reset). Saved in the crash bundle by
+# diag-report.sh: absent file = not checked, empty file = checked, none found.
+# Plain call (sets globals): real [Hardware Error] lines raise the kernel
+# score; corrected-only lines raise it to 3 at most. Raise-only.
+analyze_mce_next_boot() {
+    MCE_NEXT_BOOT=""
+    [ -n "${ANALYZE_SESSION:-}" ] && [ -n "${FD_ARCHIVE:-}" ] || return 0
+    local f lines="" t=0
+    for f in "$FD_ARCHIVE/crash_${ANALYZE_SESSION}_"*/mce-next-boot.txt; do
+        [ -r "$f" ] || continue
+        lines=$(head -n 50 "$f" 2>/dev/null || true)
+        if [ -z "$lines" ]; then MCE_NEXT_BOOT="none"; return 0; fi
+        MCE_NEXT_BOOT="$lines"
+        # corrected-only (never "Uncorrected") caps at 3; anything else is 4
+        if [ -z "$(printf '%s\n' "$lines" | grep -avE '(^|[^n])[Cc]orrected|\<CE\>' || true)" ]; then t=3; else t=4; fi
+        [ "$SCORE_KERNEL" -ge "$t" ] || SCORE_KERNEL=$t
+        KERNEL_EVIDENCE+="${KERNEL_EVIDENCE:+$'\n'}[next-boot machine check] ${lines//$'\n'/$'\n'[next-boot machine check] }"
+        return 0
+    done
+}
+
 # ---- pstore: kernel panic records ----
 # Lists records near the freeze; root-only contents are noted (and are
 # auto-copied into crash bundles when fd-pstore-dump is installed).
@@ -490,11 +514,58 @@ analyze_pstore() {
     fi
 }
 
+# ---- Power supply before death (fast stream: ac=/bat=/vbat_mv=/pbat_mw=/usbN=) ----
+# Source changes (mains or a USB-C port going on/off, PD contract change),
+# lowest battery voltage, discharge power (only meaningful while Discharging).
+analyze_power() {
+    POWER_INFO=""
+    local freeze_ts="$1" window=120 f fields ts age field v
+    local n=0 changes="" prev_src="" src bat_last="?" bat_ts=-1 vmin=999999 pmax=-1 ac="" u="" vbat="" pbat="" st=""
+    for f in $(recent_stream_files fast "$freeze_ts" "$window"); do
+        while IFS='|' read -ra fields; do
+            ts=$(epoch_int "${fields[0]:-}")
+            [ -n "$ts" ] || continue
+            age=$((freeze_ts - ts))
+            (( age >= 0 && age <= window )) || continue
+            ac=""; u=""; vbat=""; pbat=""; st=""
+            for field in "${fields[@]}"; do
+                case "$field" in
+                    ac=*)      ac=${field#ac=} ;;
+                    bat=*)     st=${field#bat=} ;;
+                    vbat_mv=*) vbat=${field#vbat_mv=} ;;
+                    pbat_mw=*) pbat=${field#pbat_mw=} ;;
+                    usb[0-9]*=*) u+="${field%%=*}:${field#*=} " ;;
+                esac
+            done
+            [ -n "$ac$u$st" ] || continue
+            n=$((n + 1))
+            src="ac=$ac ${u% }"
+            if [ -n "$prev_src" ] && [ "$src" != "$prev_src" ]; then
+                changes+="    $(date -d "@$ts" '+%T' 2>/dev/null): ${prev_src} -> ${src}"$'\n'
+            fi
+            prev_src=$src
+            [[ "$vbat" =~ ^[0-9]+$ ]] && [ "$vbat" -gt 0 ] && [ "$vbat" -lt "$vmin" ] && vmin=$vbat
+            if [ "$st" = "Discharging" ] && [[ "$pbat" =~ ^[0-9]+$ ]] && [ "$pbat" -gt "$pmax" ]; then pmax=$pbat; fi
+            if [ "$ts" -ge "$bat_ts" ]; then bat_ts=$ts; bat_last="$st ($src)"; fi
+        done < "$f"
+    done
+    [ "$n" -gt 0 ] || return 0
+    POWER_INFO="  samples=$n in last ${window}s | last: $bat_last"
+    [ "$vmin" -eq 999999 ] || POWER_INFO+=" | min battery ${vmin}mV"
+    if [ "$pmax" -ge 0 ]; then POWER_INFO+=" | max discharge ${pmax}mW"; else POWER_INFO+=" | discharge power n/a (not discharging)"; fi
+    if [ -n "$changes" ]; then
+        POWER_INFO+=$'\n'"  power source changes:"$'\n'"${changes%$'\n'}"
+    else
+        POWER_INFO+=$'\n'"  no power source change in the window"
+    fi
+}
+
 # ---- CPU frequency posture before death (cpu stream) ----
 analyze_cpu_freq() {
     local freeze_ts="$1" window=120
     local n=0 max_seen=0 boost_last="?" taint_last="?" nhi_max=0 f
     local boost_ts=-1 taint_ts=-1 fields ts age field v
+    local idle_t_deep=0 idle_t_all=0 idle_seen=0 deep_names=0 dt_c idle_f pair nm ut
     for f in $(recent_stream_files cpu "$freeze_ts" "$window"); do
         while IFS='|' read -ra fields; do
             ts=$(epoch_int "${fields[0]:-}")
@@ -509,13 +580,34 @@ analyze_cpu_freq() {
                              [ "$v" -gt "$nhi_max" ] 2>/dev/null && nhi_max=$v ;;
                     boost=*) if [ "$ts" -ge "$boost_ts" ]; then boost_last=${field#boost=}; boost_ts=$ts; fi ;;
                     taint=*) if [ "$ts" -ge "$taint_ts" ]; then taint_last=${field#taint=}; taint_ts=$ts; fi ;;
+                    dt=*)    v=${field#dt=}; dt_c=""
+                             # hundredths of a second; resume gaps (s2idle time is not counted) are skipped
+                             [[ "$v" =~ ^([0-9]+)\.([0-9]+)$ ]] && dt_c=$((10#${BASH_REMATCH[1]} * 100 + 10#${BASH_REMATCH[2]:0:2})) ;;
+                    idle=*)  idle_f=${field#idle=} ;;
                 esac
             done
+            if [ -n "${idle_f:-}" ] && [ -n "${dt_c:-}" ] && [ "$dt_c" -le 1000 ]; then
+                idle_seen=1
+                for pair in ${idle_f//,/ }; do
+                    nm=${pair%%:*}; ut=${pair##*/}
+                    [[ "$ut" =~ ^[0-9]+$ ]] || continue
+                    idle_t_all=$((idle_t_all + ut))
+                    case "$nm" in POLL|C1) ;; *) idle_t_deep=$((idle_t_deep + ut)); deep_names=1 ;; esac
+                done
+            fi
+            idle_f=""; dt_c=""
             n=$((n + 1))
         done < "$f"
     done
     if [ "$n" -gt 0 ]; then
         CPU_FREQ_INFO="  samples=$n in last ${window}s | peak core freq ${max_seen}MHz | max cores >90% fmax: $nhi_max | boost=$boost_last | tainted=$taint_last"
+        if [ "$idle_seen" -eq 1 ]; then
+            if [ "$deep_names" -eq 0 ]; then
+                CPU_FREQ_INFO+=$'\n'"  idle states: deep C-states (C2+) not present (disabled?)"
+            elif [ "$idle_t_all" -gt 0 ]; then
+                CPU_FREQ_INFO+=$'\n'"  idle time in deep C-states (C2+): $((idle_t_deep * 100 / idle_t_all))% of idle time"
+            fi
+        fi
     fi
 }
 
@@ -535,7 +627,7 @@ load_context() {
         ctx=$(ls -1t "$FD_LOGS"/context_*.log 2>/dev/null | head -1 || true)
     fi
     if [ -n "$ctx" ] && [ -f "$ctx" ]; then
-        CONTEXT_INFO=$(grep -aE '^(Linux|cmdline|bios_version|bios_date|microcode|boost|governor|tainted|amd_pstate)' "$ctx" 2>/dev/null | sed 's/^/  /' || true)
+        CONTEXT_INFO=$(grep -aE '^(Linux|cmdline|bios_version|bios_date|microcode|boost|governor|tainted|amd_pstate|idle_driver|power_supplies)' "$ctx" 2>/dev/null | sed 's/^/  /' || true)
     elif [ -n "$id" ]; then
         CONTEXT_NOTE="  (no context snapshot recorded for this session)"
     fi
@@ -979,7 +1071,9 @@ generate_report() {
     analyze_leak "$freeze_ts"
     analyze_kernel_faults "$freeze_ts"
     analyze_pstore "$freeze_ts"
+    analyze_mce_next_boot
     analyze_cpu_freq "$freeze_ts"
+    analyze_power "$freeze_ts"
     load_context
 
     local same_boot_info
@@ -1004,6 +1098,12 @@ generate_report() {
         echo "Freeze at: $ftime_str"
         local reset_reason; reset_reason=$(reset_reason_info)
         [ -z "$reset_reason" ] || echo "Hardware reset reason (next boot): $reset_reason"
+        case "$MCE_NEXT_BOOT" in
+            "") ;;
+            none) echo "Machine-check lines (next boot): none reported" ;;
+            *)  echo "Machine-check lines (next boot): $(printf '%s\n' "$MCE_NEXT_BOOT" | wc -l) line(s)"
+                printf '%s\n' "$MCE_NEXT_BOOT" | head -3 | sed 's/^/  /' ;;
+        esac
         if [ -n "$same_boot_info" ]; then
             local crash_count="${same_boot_info%%|*}"
             local crash_list="${same_boot_info#*|}"
@@ -1043,6 +1143,12 @@ generate_report() {
         if [ -n "$CPU_FREQ_INFO" ]; then
             echo "CPU FREQ BEFORE FREEZE (transient/boost forensics)"
             echo "$CPU_FREQ_INFO"
+            echo ""
+        fi
+
+        if [ -n "$POWER_INFO" ]; then
+            echo "POWER BEFORE FREEZE (supply/charger forensics)"
+            echo "$POWER_INFO"
             echo ""
         fi
 

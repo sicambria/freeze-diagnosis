@@ -31,7 +31,7 @@ case "$*" in
     "cmp "*) exit 1 ;;
     "-n /usr/bin/journalctl --list-boots --no-pager") [ -f "${STUB_BOOTS:-}" ] && cat "$STUB_BOOTS"; exit "${STUB_BOOTS_RC:-0}" ;;
     "-n /usr/bin/journalctl -b -1 -o short-precise --no-pager") [ -f "${STUB_JOURNAL:-}" ] && cat "$STUB_JOURNAL"; exit 0 ;;
-    "-n /usr/bin/journalctl -k -b 0 -o short-iso --no-pager") [ -f "${STUB_KLOG:-}" ] && cat "$STUB_KLOG"; exit 0 ;;
+    "-n /usr/bin/journalctl -k -b 0 -o short-iso --no-pager") [ -f "${STUB_KLOG:-}" ] && cat "$STUB_KLOG"; exit "${STUB_KLOG_RC:-0}" ;;
 esac
 if [ "$1" = install ] && [ "$#" = 9 ]; then
     case "$9" in *.freeze-diag.new) cp "$8" "$TEST_DIR/staged_sudoers" ;; esac
@@ -186,6 +186,49 @@ body_no_reset_reason_file_when_absent() {
 test_bundle_has_no_reset_reason_file_when_none_reported() {
     test_start "no reset-reason file when the kernel reported none"
     run_body body_no_reset_reason_file_when_absent
+    test_end
+}
+
+body_mce_lines() {
+    setup_report sess_1
+    export STUB_KLOG="$TEST_DIR/klog.txt"
+    printf '%s\n' "host kernel: EDAC MC: Ver: 3.0.0" "host kernel: MCE: In-kernel MCE decoding enabled." \
+        "host kernel: RAS: Correctable Errors collector initialized." \
+        "host kernel: mce: [Hardware Error]: CPU 3: Machine Check: 0 Bank 5: bea0000000000108" > "$STUB_KLOG"
+    bash "$PROJ/diag-report.sh" --session sess_1 > /dev/null 2>&1
+    local f; f="$(bundle_dir)/mce-next-boot.txt"
+    assert_eq 1 "$(wc -l < "$f")" "only the real machine-check line kept" &&
+    assert_contains "$(cat "$f")" "Bank 5"
+}
+test_bundle_saves_machine_check_lines() {
+    test_start "crash bundle keeps machine-check lines, not routine boot lines"
+    run_body body_mce_lines
+    test_end
+}
+
+body_mce_empty_when_clean() {
+    setup_report sess_1
+    export STUB_KLOG="$TEST_DIR/klog.txt"
+    printf '%s\n' "host kernel: EDAC MC: Ver: 3.0.0" "host kernel: MCE: In-kernel MCE decoding enabled." > "$STUB_KLOG"
+    bash "$PROJ/diag-report.sh" --session sess_1 > /dev/null 2>&1
+    [ -e "$(bundle_dir)/mce-next-boot.txt" ] && [ ! -s "$(bundle_dir)/mce-next-boot.txt" ]
+}
+test_bundle_mce_file_empty_means_checked_clean() {
+    test_start "empty mce-next-boot.txt = checked, none found"
+    run_body body_mce_empty_when_clean
+    test_end
+}
+
+body_mce_absent_when_unreadable() {
+    setup_report sess_1
+    export STUB_KLOG_RC=1
+    bash "$PROJ/diag-report.sh" --session sess_1 > /dev/null 2>&1
+    assert_contains "$(cat "$FD_LOGS/diag_events.log")" "crash summary generated" &&
+    [ ! -e "$(bundle_dir)/mce-next-boot.txt" ] && [ ! -e "$(bundle_dir)/reset-reason.txt" ]
+}
+test_bundle_mce_file_absent_when_journal_unreadable() {
+    test_start "no mce file (not checked) when the kernel log read fails; report still completes"
+    run_body body_mce_absent_when_unreadable
     test_end
 }
 

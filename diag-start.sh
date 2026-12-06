@@ -518,6 +518,8 @@ write_context_snapshot() {
         echo "amd_pstate: $(cat /sys/devices/system/cpu/amd_pstate/status 2>/dev/null)"
         echo "governor: $(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_governor 2>/dev/null)"
         echo "max_khz: $(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null)"
+        echo "idle_driver: $(cat /sys/devices/system/cpu/cpuidle/current_driver 2>/dev/null) / $(cat /sys/devices/system/cpu/cpuidle/current_governor 2>/dev/null) states=$(cat /sys/devices/system/cpu/cpu0/cpuidle/state*/name 2>/dev/null | tr '\n' ',')"
+        echo "power_supplies: $(cat /sys/class/power_supply/*/type 2>/dev/null | sort | uniq -c | tr -s ' \n' ' ')"
         echo "--- PANIC POSTURE (sysctl) ---"
         sysctl kernel.panic kernel.panic_on_oops kernel.softlockup_panic \
                kernel.hardlockup_panic kernel.hung_task_panic 2>/dev/null

@@ -1021,6 +1021,81 @@ test_analyze_cpu_freq_with_data() {
     test_end
 }
 
+test_analyze_mce_next_boot() {
+    test_start "analyze_mce_next_boot: absent=not checked, empty=none, real lines raise score (raise-only), corrected caps at 3"
+    source_deps
+    reset_scores
+    FD_ARCHIVE="$TEST_DIR/archive"; ANALYZE_SESSION="bootm_1"
+    local b="$FD_ARCHIVE/crash_${ANALYZE_SESSION}_20260101" rc=0
+    mkdir -p "$b"
+    analyze_mce_next_boot
+    assert_eq "" "$MCE_NEXT_BOOT" "absent file" || rc=1
+    : > "$b/mce-next-boot.txt"
+    analyze_mce_next_boot
+    assert_eq "none" "$MCE_NEXT_BOOT" "empty file" || rc=1
+    assert_eq 0 "$SCORE_KERNEL" "clean leaves score" || rc=1
+    echo "kernel: EDAC MC0: 1 CE on mc#0csrow#1channel#0" > "$b/mce-next-boot.txt"
+    analyze_mce_next_boot
+    assert_eq 3 "$SCORE_KERNEL" "corrected only caps at 3" || rc=1
+    echo "kernel: mce: [Hardware Error]: CPU 3: Machine Check: 0 Bank 5" > "$b/mce-next-boot.txt"
+    analyze_mce_next_boot
+    assert_eq 4 "$SCORE_KERNEL" "real machine check raises to 4" || rc=1
+    assert_contains "$KERNEL_EVIDENCE" "[next-boot machine check]" "evidence appended" || rc=1
+    SCORE_KERNEL=5
+    analyze_mce_next_boot
+    assert_eq 5 "$SCORE_KERNEL" "never lowers" || rc=1
+    [ "$rc" -eq 0 ]
+    test_end
+}
+
+test_analyze_cpu_freq_idle_share_and_missing_deep() {
+    test_start "analyze_cpu_freq: deep idle share, skips resume gaps, flags missing deep states"
+    source_deps
+    reset_scores
+    local rc=0 freeze_ts=1000000
+    write_to_segment "cpu" "19700101_120000" "999990|fmax=4200|nhi=2|boost=1|taint=0|dt=2.00|idle=POLL:1/100,C1:1/100,C2:1/200,C3:1/600"
+    write_to_segment "cpu" "19700101_120000" "999995|fmax=4200|nhi=2|boost=1|taint=0|dt=900.00|idle=C3:1/99999999"
+    analyze_cpu_freq "$freeze_ts"
+    assert_contains "$CPU_FREQ_INFO" "80% of idle time" "share; resume gap ignored" || rc=1
+    reset_scores
+    rm -f "$FD_LOGS"/cpu_*.log
+    write_to_segment "cpu" "19700101_120000" "999990|fmax=4200|nhi=2|boost=1|taint=0|dt=2.00|idle=POLL:1/100,C1:1/100"
+    analyze_cpu_freq "$freeze_ts"
+    assert_contains "$CPU_FREQ_INFO" "not present" "deep states missing" || rc=1
+    reset_scores
+    rm -f "$FD_LOGS"/cpu_*.log
+    write_to_segment "cpu" "19700101_120000" "999990|fmax=4200|nhi=2|boost=1|taint=0"
+    analyze_cpu_freq "$freeze_ts"
+    assert_not_contains "$CPU_FREQ_INFO" "idle" "old lines tolerated" || rc=1
+    [ "$rc" -eq 0 ]
+    test_end
+}
+
+test_analyze_power() {
+    test_start "analyze_power: source change, min voltage, discharge power only while discharging"
+    source_deps
+    reset_scores
+    local rc=0 freeze_ts=1000000
+    write_to_segment "fast" "19700101_120000" "999980|psic=0|ac=1|bat=Not_charging|cap=76|vbat_mv=12100|pbat_mw=0|usb0=0,C|usb1=1,PD|top3=a"
+    write_to_segment "fast" "19700101_120000" "999990|psic=0|ac=0|bat=Discharging|cap=76|vbat_mv=11800|pbat_mw=25000|usb0=0,C|usb1=0,C|top3=a"
+    analyze_power "$freeze_ts"
+    assert_contains "$POWER_INFO" "min battery 11800mV" || rc=1
+    assert_contains "$POWER_INFO" "max discharge 25000mW" || rc=1
+    assert_contains "$POWER_INFO" "power source changes" || rc=1
+    assert_contains "$POWER_INFO" "ac=1 usb0:0,C usb1:1,PD -> ac=0 usb0:0,C usb1:0,C" || rc=1
+    reset_scores; rm -f "$FD_LOGS"/fast_*.log
+    write_to_segment "fast" "19700101_120000" "999990|psic=0|ac=1|bat=Not_charging|cap=76|vbat_mv=12100|pbat_mw=0|top3=a"
+    analyze_power "$freeze_ts"
+    assert_contains "$POWER_INFO" "discharge power n/a" || rc=1
+    assert_contains "$POWER_INFO" "no power source change" || rc=1
+    reset_scores; rm -f "$FD_LOGS"/fast_*.log
+    write_to_segment "fast" "19700101_120000" "999990|psic=0|top3=a"
+    analyze_power "$freeze_ts"
+    assert_empty "$POWER_INFO" "old lines: no section" || rc=1
+    [ "$rc" -eq 0 ]
+    test_end
+}
+
 test_analyze_cpu_freq_no_data() {
     test_start "analyze_cpu_freq empty when no cpu files"
     source_deps

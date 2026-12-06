@@ -121,6 +121,7 @@ test_collector_fast_step_line_and_oom_delta() {
     local rc=0
     mkdir -p "$TEST_DIR/proc"
     FD_PROC_DIR="$TEST_DIR/proc"
+    POWER_DIR="$TEST_DIR/no_power_supply"
     printf 'oom_kill 5\n' > "$TEST_DIR/proc/vmstat"
     open_segment fast 600
     LAST_OOM=$(read_oom_kill)          # what main() does before the loop
@@ -128,11 +129,11 @@ test_collector_fast_step_line_and_oom_delta() {
     printf 'oom_kill 8\n' > "$TEST_DIR/proc/vmstat"
     fast_step
     local l1 l2
-    l1=$(sed -n 1p "$FD_CURRENT_SEGMENT"); l2=$(sed -n 2p "$FD_CURRENT_SEGMENT")
+    l1=$(grep -v '^#' "$FD_CURRENT_SEGMENT" | sed -n 1p); l2=$(grep -v '^#' "$FD_CURRENT_SEGMENT" | sed -n 2p)
     assert_contains "$l1" "|oomd=0|" "first sample after seeding must not count boot-time kills" || rc=1
     assert_contains "$l2" "|oomd=3|" "later sample reports the increase" || rc=1
     local key
-    for key in psic psim psimf psii l1 l5 l15 mavail swapt swapf swapc cache anon sunrec ctemp gtemp ntemp rprocs dprocs xorg nsess top3; do
+    for key in psic psim psimf psii l1 l5 l15 mavail swapt swapf swapc cache anon sunrec ctemp gtemp ntemp rprocs dprocs xorg nsess ac bat cap vbat_mv pbat_mw top3; do
         assert_contains "$l1" "|$key=" "field $key" || rc=1
     done
     assert_eq "2" "$COUNTER" "counter advanced" || rc=1
@@ -256,6 +257,7 @@ test_collector_cpu_step_stats_and_junk() {
     HW_MAX=4000000
     GOV_PATH="$TEST_DIR/none"; PSTATE_PATH="$TEST_DIR/none"
     BOOST_PATH="$TEST_DIR/boost"; echo 1 > "$BOOST_PATH"
+    CPUIDLE_BASE="$TEST_DIR/no_cpuidle"; UPTIME_PATH="$TEST_DIR/no_uptime"
     open_segment cpu 600
     cpu_step
     cpu_step
@@ -263,6 +265,84 @@ test_collector_cpu_step_stats_and_junk() {
     assert_contains "$content" "# governor=?" "header written once per segment" || rc=1
     assert_eq "1" "$(grep -c '^# governor' "$FD_CURRENT_SEGMENT")" "single header" || rc=1
     assert_contains "$content" "|fmin=2000|favg=3000|fmax=4000|ncpu=2|nhi=1|boost=1|taint=" "stats (junk ignored)" || rc=1
+    [ "$rc" -eq 0 ]
+    test_end
+}
+
+
+# fake cpuidle tree: mk_idle <cpu> <state#> <name> <usage> <time_us>
+mk_idle() {
+    local d="$CPUIDLE_BASE/cpu$1/cpuidle/state$2"
+    mkdir -p "$d"; echo "$3" > "$d/name"; echo "$4" > "$d/usage"; echo "$5" > "$d/time"; echo 0 > "$d/disable"
+}
+
+test_collector_cpu_idle_deltas() {
+    test_start "cpu: idle_sample sums per state name, skips first sample and a CPU whose counters reset"
+    source "$REPO_LIB/collector_cpu.sh"
+    local rc=0
+    CPUIDLE_BASE="$TEST_DIR/idle"; UPTIME_PATH="$TEST_DIR/uptime"
+    echo "100.00 500.00" > "$UPTIME_PATH"
+    mk_idle 0 0 POLL 10 100; mk_idle 0 1 C2 100 1000
+    mk_idle 1 0 POLL 20 200; mk_idle 1 1 C2 200 2000
+    idle_sample
+    assert_eq "" "$IDLE_FIELDS" "first sample writes no deltas" || rc=1
+    echo "102.01 500.00" > "$UPTIME_PATH"
+    mk_idle 0 0 POLL 11 150; mk_idle 0 1 C2 105 1500
+    mk_idle 1 0 POLL 22 260; mk_idle 1 1 C2 3 40     # cpu1 C2 counters restarted
+    idle_sample
+    assert_eq "|dt=2.01|idle=POLL:3/110,C2:5/500" "$IDLE_FIELDS" "deltas by name; reset path skipped" || rc=1
+    [ "$rc" -eq 0 ]
+    test_end
+}
+
+test_collector_cpu_idle_missing_deep_states_and_header() {
+    test_start "cpu: cstates header lists present states; a tree without C2/C3 only reports shallow ones"
+    source "$REPO_LIB/collector_cpu.sh"
+    local rc=0
+    CPUIDLE_BASE="$TEST_DIR/idle2"; UPTIME_PATH="$TEST_DIR/none"
+    CPUIDLE_DRIVER_PATH="$TEST_DIR/drv"; CPUIDLE_GOV_PATH="$TEST_DIR/gov"
+    echo acpi_idle > "$CPUIDLE_DRIVER_PATH"; echo menu > "$CPUIDLE_GOV_PATH"
+    mk_idle 0 0 POLL 1 1; mk_idle 0 1 C1 1 1
+    open_segment cpu 600
+    write_cstates_header
+    assert_eq "# cstates=POLL,C1 disabled=0,0 driver=acpi_idle governor=menu interval=$INTERVAL" "$(cat "$FD_CURRENT_SEGMENT")" "header" || rc=1
+    idle_sample; mk_idle 0 1 C1 2 5; idle_sample
+    assert_not_contains "$IDLE_FIELDS" "C2" "no deep state reported" || rc=1
+    assert_contains "$IDLE_FIELDS" "dt=?" "no uptime -> dt unknown" || rc=1
+    [ "$rc" -eq 0 ]
+    test_end
+}
+
+# fake power_supply tree: mk_psu <name> <type> [file=value ...]
+mk_psu() {
+    local d="$POWER_DIR/$1"; shift
+    mkdir -p "$d"; echo "$1" > "$d/type"; shift
+    local kv
+    for kv in "$@"; do echo "${kv#*=}" > "$d/${kv%%=*}"; done
+}
+
+test_collector_fast_power_sample() {
+    test_start "fast: power_sample reads allow-listed files, converts units, indexes USB-C ports"
+    source "$REPO_LIB/collector_fast.sh"
+    local rc=0
+    POWER_DIR="$TEST_DIR/psu"
+    mk_psu AC0 Mains online=1
+    mk_psu BATX Battery status="Not charging" capacity=76 voltage_now=12120000 power_now=327000 serial_number=SECRET1
+    mk_psu "usb:one" USB online=0 "usb_type=C [PD] PD_PPS" scope=Device
+    mk_psu "usb:two" USB online=1 "usb_type=[C] PD PD_PPS" scope=Device
+    mk_psu hid-peer Battery status=Discharging capacity=5 scope=Device
+    power_discover
+    power_sample
+    assert_eq "ac=1|bat=Not_charging|cap=76|vbat_mv=12120|pbat_mw=327|usb0=0,PD|usb1=1,C|" "$POWER_FIELDS" "fields" || rc=1
+    open_segment fast 600
+    power_header
+    assert_not_contains "$(cat "$FD_CURRENT_SEGMENT")" "SECRET1" "no serial in header" || rc=1
+    assert_contains "$(cat "$FD_CURRENT_SEGMENT")" "usb1=usb:two" "name->index map" || rc=1
+    rm -rf "$POWER_DIR/BATX/voltage_now"
+    power_sample
+    assert_contains "$POWER_FIELDS" "|vbat_mv=?|" "missing file -> ?" || rc=1
+    POWER_DIR="$TEST_DIR/nothing"; power_discover; power_sample
+    assert_eq "ac=?|bat=?|cap=?|vbat_mv=?|pbat_mw=?|" "$POWER_FIELDS" "no supplies" || rc=1
     [ "$rc" -eq 0 ]
     test_end
 }

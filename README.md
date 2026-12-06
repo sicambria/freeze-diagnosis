@@ -61,7 +61,7 @@ Freeze-diag solves this by writing to disk with `O_DSYNC` — every write is a k
 ┌──────────────────────────────────────────────────────┐
 │                    diag-start.sh                      │
 │  ┌──────────┐  ┌──────────┐  ┌──────────┐           │
-│  │heartbeat │  │  fast    │  │   gpu    │  …  6 total│
+│  │heartbeat │  │  fast    │  │   gpu    │  …  7 total│
 │  │  (1s)    │  │  (5s)    │  │  (5s)    │           │
 │  └────┬─────┘  └────┬─────┘  └────┬─────┘           │
 │       │              │              │                 │
@@ -90,9 +90,9 @@ Seven independent background processes, each writing to its own timestamped (UTC
 | Collector | Interval | What It Records |
 |-----------|----------|-----------------|
 | **heartbeat** | 1 s | Epoch timestamp + counter, written with `O_DSYNC`. Last line before the freeze is the freeze timestamp (±1s). |
-| **fast** | 5 s | PSI pressure (CPU/memory/IO), load average, MemAvailable, swap total/free (`swapt=`, `swapf=`), OOM kill delta, CPU/GPU/NVMe temperatures, top-3 processes by RSS |
+| **fast** | 5 s | PSI pressure (CPU/memory/IO), load average, MemAvailable, swap total/free (`swapt=`, `swapf=`), OOM kill delta, CPU/GPU/NVMe temperatures, power supply (`ac=`, `bat=`, `cap=`, `vbat_mv=`, `pbat_mw=`, USB-C ports as `usbN=<online>,<mode>`), top-3 processes by RSS |
 | **gpu** | 5 s | AMD GPU: busy%, VRAM/GTT usage, edge temperature, power draw (W), voltage, runtime power status, connected display connectors |
-| **cpu** | 2 s | Per-CPU frequency min/avg/max, cores near max, boost flag, kernel taint (flips on the first oops) |
+| **cpu** | 2 s | Per-CPU frequency min/avg/max, cores near max, boost flag, kernel taint (flips on the first oops), C-state usage per interval (`idle=<state>:<entries>/<µs>` summed over CPUs, `dt=` elapsed seconds) |
 | **watchdog** | 10 s | Per-target process monitoring: RSS, VSZ, CPU%, thread count, FD count, inotify watches, DRI FDs, child processes. Targets: `opencode`, `kilo` |
 | **detailed** | 60 s | Full `/proc/meminfo`, `/proc/vmstat`, `/proc/buddyinfo`, `/proc/slabinfo`, top-30 processes by RSS, inotify owners, socket summary, `iostat`, D-state processes, IRQ counts |
 | **dmesg+journal** | continuous | `dmesg -w` (kernel ring buffer) + `journalctl -f -p warning`. Every line prefixed `D:` or `J:` and ending in an `@rcv=<epoch>` receipt time; a `COLLECTOR START` marker opens each run. Needs the pinned sudoers rules. |
@@ -344,6 +344,7 @@ All tunables in `diag.conf`:
 | `FD_HEARTBEAT_INTERVAL` | 1 | Heartbeat interval (seconds) |
 | `FD_FAST_INTERVAL` | 5 | Fast metrics interval |
 | `FD_GPU_INTERVAL` | 5 | GPU metrics interval |
+| `FD_CPU_INTERVAL` | 2 | CPU frequency / C-state interval |
 | `FD_WATCHDOG_INTERVAL` | 10 | Process watchdog interval |
 | `FD_DETAILED_INTERVAL` | 60 | Detailed snapshot interval |
 | `FD_RETENTION_MINUTES` | 129600 | Keep log segments for 90 days |

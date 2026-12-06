@@ -66,6 +66,72 @@ top3_by_rss() {
     echo "$out"
 }
 
+# ---- Power supply (mains / battery / USB-C ports) ----
+# Tests the power-delivery hypothesis (charger change, source flip, voltage
+# sag). Supplies are found by their `type` file (names vary) and re-found on
+# every segment roll (hot-plug). Only an allow-list of files is read: never
+# uevent, serial_number, manufacturer or model_name. Units: sysfs uses
+# micro-V / micro-W; the line uses milli-units. Port names contain ':', so
+# USB-C ports are indexed (usb0, usb1...); the name->index map is in the
+# segment header.
+POWER_DIR=/sys/class/power_supply
+POWER_MAINS=""; POWER_BAT=""; POWER_USB=()
+POWER_HEADER_DONE=0
+
+power_discover() {
+    POWER_MAINS=""; POWER_BAT=""; POWER_USB=()
+    local d t scope
+    for d in "$POWER_DIR"/*; do
+        [ -r "$d/type" ] || continue
+        read -r t < "$d/type" 2>/dev/null || continue
+        case "$t" in
+            Mains) [ -n "$POWER_MAINS" ] || POWER_MAINS=$d ;;
+            Battery)
+                # peripherals (Bluetooth/HID) are Battery + scope=Device
+                scope=""; [ -r "$d/scope" ] && read -r scope < "$d/scope" 2>/dev/null
+                [ "$scope" = "Device" ] && continue
+                [ -n "$POWER_BAT" ] || POWER_BAT=$d ;;
+            USB) POWER_USB+=("$d") ;;
+        esac
+    done
+}
+
+# pwr_read <file> : value in $PWR_V ("?" when missing/unreadable)
+pwr_read() {
+    PWR_V="?"
+    [ -r "$1" ] || return 0
+    read -r PWR_V < "$1" 2>/dev/null || PWR_V="?"
+    [ -n "$PWR_V" ] || PWR_V="?"
+}
+
+power_header() {
+    local h="# power: ac=${POWER_MAINS##*/} bat=${POWER_BAT##*/}" i=0 d
+    for d in "${POWER_USB[@]}"; do h+=" usb$i=${d##*/}"; i=$((i + 1)); done
+    fsync_line "$FD_CURRENT_SEGMENT" "$h"
+}
+
+# Sets POWER_FIELDS to "ac=..|bat=..|cap=..|vbat_mv=..|pbat_mw=..|usbN=online,type|"
+power_sample() {
+    local ac="?" st="?" cap="?" v="?" p="?" i=0 d ut f=""
+    if [ -n "$POWER_MAINS" ]; then pwr_read "$POWER_MAINS/online"; ac=$PWR_V; fi
+    if [ -n "$POWER_BAT" ]; then
+        pwr_read "$POWER_BAT/status"; st=$PWR_V
+        pwr_read "$POWER_BAT/capacity"; cap=$PWR_V
+        pwr_read "$POWER_BAT/voltage_now"; [[ "$PWR_V" =~ ^[0-9]+$ ]] && v=$((PWR_V / 1000))
+        pwr_read "$POWER_BAT/power_now"; [[ "$PWR_V" =~ ^[0-9]+$ ]] && p=$((PWR_V / 1000))
+    fi
+    for d in "${POWER_USB[@]}"; do
+        pwr_read "$d/online"; ut="?"
+        f+="usb$i=$PWR_V,"
+        if [ -r "$d/usb_type" ]; then
+            read -r ut < "$d/usb_type" 2>/dev/null || ut=""
+            [[ "$ut" =~ \[([A-Za-z0-9_]+)\] ]] && ut=${BASH_REMATCH[1]} || ut="?"
+        fi
+        f+="$ut|"; i=$((i + 1))
+    done
+    POWER_FIELDS="ac=$ac|bat=${st// /_}|cap=$cap|vbat_mv=$v|pbat_mw=$p|$f"
+}
+
 # One sample: roll the segment if due, write one metrics line.
 fast_step() {
     local now
@@ -74,7 +140,14 @@ fast_step() {
     # Segment rollover
     if should_roll_segment "$SEGMENT"; then
         open_segment "$STREAM" "$SEGMENT"
+        POWER_HEADER_DONE=0
     fi
+    if [ "$POWER_HEADER_DONE" -eq 0 ]; then
+        power_discover
+        power_header
+        POWER_HEADER_DONE=1
+    fi
+    power_sample
 
     # PSI (bash builtin, no subprocesses besides the command substitution)
     local psi_cpu psi_mem_some psi_mem_full psi_io
@@ -161,6 +234,7 @@ fast_step() {
     line+="ctemp=$cpu_temp|gtemp=$gpu_temp|ntemp=$nvme_temp|"
     line+="rprocs=$r_count|dprocs=$d_count|"
     line+="xorg=$xorg_up|xpss=$xrss|xpcpu=$xcpu|xetime=$xetime|nsess=$session_count|"
+    line+="$POWER_FIELDS"
     line+="top3=$top_procs"
 
     fsync_line "$FD_CURRENT_SEGMENT" "$line"
