@@ -12,3 +12,6 @@ archive/
 *.swp
 .DS_Store
 Thumbs.db
+
+# Incident RCAs stay local
+errors/
