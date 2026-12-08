@@ -480,37 +480,103 @@ analyze_mce_next_boot() {
 }
 
 # ---- pstore: kernel panic records ----
-# Lists records near the freeze; root-only contents are noted (and are
-# auto-copied into crash bundles when fd-pstore-dump is installed).
+# One kernel dump is split into part files, each headed "Oops#1 Part10" or
+# "Panic#2 Part3" (higher part = older text). systemd-pstore may spread the
+# parts over several directories, and the crash bundle holds a second copy.
+PSTORE_DECISIVE_PATTERN='Kernel panic - not syncing|RIP: 0010:|CR2:|BUG:|Comm:|general protection fault|Oops: '
+
+# Adds one dump (its part files as "part<TAB>path" arguments) to PSTORE_INFO
+# and, when readable text names a fault, to the caller's `evidence`.
+pstore_add_record() {
+    local label="$1" mt="$2" entry f hdr text="" hits when
+    shift 2
+    local -a files=()
+    while IFS=$'\t' read -r _ f; do files+=("$f"); done \
+        < <(printf '%s\n' "$@" | sort -t $'\t' -k1,1nr)
+    for f in "${files[@]}"; do
+        [ -r "$f" ] || continue
+        hdr=""; IFS= read -r hdr 2>/dev/null < "$f" || true
+        # no newline added: a line cut at a part boundary is rejoined
+        if [[ "$hdr" =~ ^[A-Za-z]+#[0-9]+\ Part[0-9]+ ]]; then
+            text+=$(tail -n +2 "$f" 2>/dev/null | tr -d '\0'; echo .)
+        else
+            text+=$(head -c 1048576 "$f" 2>/dev/null | tr -d '\0'; echo .)
+        fi
+        text=${text%.}
+    done
+    when=$(date -d "@$mt" '+%F %T' 2>/dev/null || echo "$mt")
+    PSTORE_INFO+="  $when  $label  (${#files[@]} file(s), ${files[0]%/*})"
+    [ -r "${files[0]}" ] || PSTORE_INFO+="  [root-only]"
+    PSTORE_INFO+=$'\n'
+
+    # Strip printk prefixes so the repeats within one dump collapse.
+    hits=$(printf '%s\n' "$text" | { grep -aE "$PSTORE_DECISIVE_PATTERN" || true; })
+    [ -n "$hits" ] || hits=$(printf '%s\n' "$text" | { grep -aE "$KERNEL_FAULT_PATTERN" || true; })
+    [ -n "$hits" ] || return 0
+    hits=$(printf '%s\n' "$hits" | sed -E 's/^(<[0-9]+>)?(\[[ 0-9.]+\] ?)?//' | awk '!seen[$0]++' | tail -n 8)
+    evidence+="${evidence:+$'\n'}[pstore $label @ $when] ${hits//$'\n'/$'\n'[pstore $label @ $when] }"
+}
+
+# Lists each dump near the freeze once and surfaces its decisive lines as
+# kernel-fault evidence. Root-only records are listed but cannot be read
+# (fd-pstore-dump copies them into the crash bundle).
 analyze_pstore() {
-    local freeze_ts="$1" info="" d mt t hits
-    local -a dirs=() recs=()
+    local freeze_ts="$1" f mt hdr id key part evidence=""
+    local -a dirs=() group=()
+    local -A copy=()
+    PSTORE_INFO=""
     # FD_PSTORE_DIRS (space separated) overrides the system locations (tests).
     read -r -a dirs <<< "${FD_PSTORE_DIRS:-/var/lib/systemd/pstore /sys/fs/pstore}"
-    for d in "${dirs[@]}"; do recs+=("$d"/*); done
-    # Copies preserved in the crash bundle by fd-pstore-dump: readable even
-    # when /sys/fs/pstore is root-only or already cleared.
     if [ -n "${ANALYZE_SESSION:-}" ] && [ -n "${FD_ARCHIVE:-}" ]; then
-        recs+=("$FD_ARCHIVE/crash_${ANALYZE_SESSION}_"*/pstore.*/copy-*/*)
+        dirs+=("$FD_ARCHIVE/crash_${ANALYZE_SESSION}_"*/pstore.*/copy-*)
     fi
-    for d in "${recs[@]}"; do
-        [ -e "$d" ] || continue
-        mt=$(stat -c %Y "$d" 2>/dev/null) || continue
+    # The same record file seen twice (live and bundle) counts once; the
+    # readable copy wins. dmesg.txt only repeats the parts beside it.
+    while IFS=$'\t' read -r mt f; do
+        mt=${mt%.*}
         # Records written within 1h before .. 24h after the freeze
-        if [ "$mt" -ge $((freeze_ts - 3600)) ] && [ "$mt" -le $((freeze_ts + 86400)) ]; then
-            info+="  $(date -d "@$mt" '+%F %T' 2>/dev/null)  $d"$'\n'
-            if [ -f "$d" ] && [ -r "$d" ]; then
-                hits=$(head -c 1048576 "$d" 2>/dev/null | grep -aE -m3 "$KERNEL_FAULT_PATTERN" || true)
-                if [ -n "$hits" ]; then
-                    info+="$(printf '%s\n' "$hits" | sed 's/^/      /')"$'\n'
-                    t=4
-                fi
-            fi
+        [ "$mt" -ge $((freeze_ts - 3600)) ] && [ "$mt" -le $((freeze_ts + 86400)) ] || continue
+        key="${f##*/}@$mt"
+        if [ -z "${copy[$key]:-}" ] || { [ ! -r "${copy[$key]}" ] && [ -r "$f" ]; }; then
+            copy[$key]="$f"
         fi
-    done
-    PSTORE_INFO="$info"
-    if [ -n "$info" ] && [ "$SCORE_KERNEL" -lt "${t:-3}" ]; then
-        SCORE_KERNEL="${t:-3}"   # a panic record exists even if no text was captured
+    done < <(find "${dirs[@]}" -type f ! -name dmesg.txt -printf '%T@\t%p\n' 2>/dev/null || true)
+    [ "${#copy[@]}" -gt 0 ] || return 0
+
+    # Group by header into dumps. A time gap or a repeated part number means
+    # another crash that happens to carry the same header.
+    local label="" last_mt=0 first_mt=0 seen=" " k m p path
+    while IFS=$'\t' read -r k m p path; do
+        if [ "${#group[@]}" -gt 0 ] && { [ "$k" != "$label" ] || [ $((m - last_mt)) -gt 60 ] || [[ "$seen" == *" $p "* ]]; }; then
+            pstore_add_record "$label" "$first_mt" "${group[@]}"
+            group=(); seen=" "
+        fi
+        [ "${#group[@]}" -gt 0 ] || first_mt=$m
+        label="$k"; last_mt=$m; seen+="$p "
+        group+=("$p"$'\t'"$path")
+    done < <(
+        for key in "${!copy[@]}"; do
+            f="${copy[$key]}"; mt="${key##*@}"; hdr=""
+            [ ! -r "$f" ] || IFS= read -r hdr 2>/dev/null < "$f" || true
+            if [[ "$hdr" =~ ^([A-Za-z]+#[0-9]+)\ Part([0-9]+) ]]; then
+                id="${BASH_REMATCH[1]}"; part="${BASH_REMATCH[2]}"
+            elif [[ "${f##*/}" =~ -efi_pstore-[0-9]{10}([0-9]{2})([0-9]{3})$ ]]; then
+                # unreadable: part and dump number are encoded in the name
+                id="dump#$((10#${BASH_REMATCH[2]}))"; part=$((10#${BASH_REMATCH[1]}))
+            else
+                id="${f##*/}"; part=0
+            fi
+            printf '%s\t%s\t%s\t%s\n' "$id" "$mt" "$part" "$f"
+        done | sort -t $'\t' -k1,1 -k2,2n
+    )
+    pstore_add_record "$label" "$first_mt" "${group[@]}"
+
+    if [ -n "$evidence" ]; then
+        SCORE_KERNEL=4
+        # first, so journal matches cannot push it out of the report
+        KERNEL_EVIDENCE="$evidence${KERNEL_EVIDENCE:+$'\n'$KERNEL_EVIDENCE}"
+    elif [ "$SCORE_KERNEL" -lt 3 ]; then
+        SCORE_KERNEL=3   # a panic record exists even if no text was captured
     fi
 }
 
@@ -1125,7 +1191,7 @@ generate_report() {
         # Kernel faults first — if present they reclassify everything else
         echo "$(severity_blocks "$SCORE_KERNEL") KERNEL FAULT ($(severity_label "$SCORE_KERNEL"))"
         if [ -n "$KERNEL_EVIDENCE" ]; then
-            echo "$KERNEL_EVIDENCE" | head -15 | while IFS= read -r l; do echo "  $l"; done
+            echo "$KERNEL_EVIDENCE" | head -30 | while IFS= read -r l; do echo "  $l"; done
             echo "  NOTE: oops/GPF/lockup lines are kernel-level faults that"
             echo "  userspace cannot cause — suspect kernel bug or hardware"
             echo "  (repeated single-bit pointer corruption across kernels = HW)."
@@ -1135,7 +1201,9 @@ generate_report() {
         if [ -n "$PSTORE_INFO" ]; then
             echo "  Panic records (pstore) near this freeze:"
             printf '%s' "$PSTORE_INFO"
-            echo "  (root-only; auto-copied into archive/ crash bundles when fd-pstore-dump is installed)"
+            if [[ "$PSTORE_INFO" == *"[root-only]"* ]]; then
+                echo "  (root-only records are copied into archive/ crash bundles when fd-pstore-dump is installed)"
+            fi
         fi
         echo ""
 

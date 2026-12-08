@@ -986,7 +986,61 @@ test_analyze_pstore_reads_crash_bundle_copy() {
     touch -d "@$((freeze_ts + 5))" "$rec/dmesg-efi-1"
     analyze_pstore "$freeze_ts"
     assert_eq 4 "$SCORE_KERNEL" "panic text in bundle copy is HIGH" || { test_end; return 1; }
-    assert_contains "$PSTORE_INFO" "Kernel panic"
+    assert_contains "$KERNEL_EVIDENCE" "Kernel panic"
+    test_end
+}
+
+# Writes one synthetic pstore part: <dir> <epoch> <part> <dump> <kind> <text>
+pstore_part() {
+    local f
+    f="$1/$(printf 'dmesg-efi_pstore-%s%02d%03d' "$2" "$3" "$4")"
+    mkdir -p "$1"
+    printf '%s#%s Part%s\n%s' "$5" "$4" "$3" "$6" > "$f"
+    touch -d "@$2" "$f"
+}
+
+test_analyze_pstore_split_dump_listed_once() {
+    test_start "analyze_pstore joins split parts (high part first), lists live+bundle once, HIGH"
+    source_deps
+    reset_scores
+    local ts=1000000000 sid="boots_999999000" root d rc=0
+    FD_PSTORE_DIRS="$TEST_DIR/live"
+    FD_ARCHIVE="$TEST_DIR/archive"
+    ANALYZE_SESSION="$sid"
+    for root in "$TEST_DIR/live" "$FD_ARCHIVE/crash_${sid}_x/pstore.y/copy-systemd-pstore"; do
+        # one dump over two directories; the panic line is cut across parts
+        pstore_part "$root/$ts/001" "$ts" 2 1 Panic \
+            $'<4>[   10.000001] CPU: 0 PID: 1 Comm: synthproc\n<4>[   10.000002] RIP: 0010:0x0\n<0>[   10.000003] Kernel panic - not '
+        pstore_part "$root/$((ts + 1))/001" "$((ts + 1))" 1 1 Panic \
+            $'syncing: Fatal exception\n<4>[   10.000004] RIP: 0010:0x0\n'
+        echo "Panic#1 Part1" > "$root/$ts/001/dmesg.txt"
+        touch -d "@$ts" "$root/$ts/001/dmesg.txt"
+    done
+    KERNEL_EVIDENCE="journal line"
+    analyze_pstore "$ts"
+    assert_eq 4 "$SCORE_KERNEL" "decisive lines are HIGH" || rc=1
+    assert_eq 1 "$(printf '%s' "$PSTORE_INFO" | grep -c .)" "one dump, listed once" || rc=1
+    assert_contains "$PSTORE_INFO" "Panic#1  (2 file(s)" || rc=1
+    assert_contains "$KERNEL_EVIDENCE" "Kernel panic - not syncing: Fatal exception" "parts rejoined in order" || rc=1
+    assert_contains "$KERNEL_EVIDENCE" "Comm: synthproc" || rc=1
+    assert_eq 1 "$(printf '%s\n' "$KERNEL_EVIDENCE" | grep -c 'RIP: 0010:0x0')" "repeats collapsed" || rc=1
+    assert_eq "journal line" "${KERNEL_EVIDENCE##*$'\n'}" "pstore evidence comes first" || rc=1
+    test_end
+    return $rc
+}
+
+test_analyze_pstore_separate_crashes_not_spliced() {
+    test_start "analyze_pstore keeps same-header dumps of two crashes apart"
+    source_deps
+    reset_scores
+    local ts=1000000000
+    FD_PSTORE_DIRS="$TEST_DIR/live"
+    ANALYZE_SESSION=""
+    pstore_part "$TEST_DIR/live/a" "$ts" 1 1 Oops $'BUG: synthetic first\n'
+    pstore_part "$TEST_DIR/live/b" "$((ts + 600))" 1 1 Oops $'BUG: synthetic second\n'
+    analyze_pstore "$ts"
+    assert_eq 2 "$(printf '%s' "$PSTORE_INFO" | grep -c .)" || { test_end; return 1; }
+    assert_contains "$KERNEL_EVIDENCE" "synthetic second"
     test_end
 }
 
