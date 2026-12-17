@@ -524,6 +524,9 @@ write_context_snapshot() {
         sysctl kernel.panic kernel.panic_on_oops kernel.panic_on_warn \
                kernel.softlockup_panic kernel.hardlockup_panic kernel.hung_task_panic \
                kernel.hung_task_timeout_secs kernel.watchdog_thresh 2>/dev/null
+        echo "panic_arm_until: $(cat "${FD_PANIC_STATE:-/var/lib/freeze-diag/panic-arm.until}" 2>/dev/null)"
+        pat=$(${FD_SYSTEMCTL:-systemctl} is-active freeze-diag-panic-arm.service 2>/dev/null || true)
+        echo "panic_arm_timer: ${pat:-unknown}"
         echo "--- AMDGPU MODULE PARAMS ---"
         for p in gpu_recovery lockup_timeout; do
             echo "$p: $(cat "/sys/module/amdgpu/parameters/$p" 2>/dev/null)"
@@ -535,6 +538,30 @@ write_context_snapshot() {
     sync_file "$ctx"
 }
 write_context_snapshot
+
+# Panic-on-event settings can reboot the machine on survivable events: say so
+# in the event log (journal) and the desktop at every start while they are armed.
+warn_panic_armed() {
+    local k v armed="" u msg
+    for k in softlockup_panic hung_task_panic panic_on_oops; do
+        [ -r "${FD_PROC_SYS:-/proc/sys}/kernel/$k" ] || continue
+        v=$(cat "${FD_PROC_SYS:-/proc/sys}/kernel/$k" 2>/dev/null || true)
+        [ "$v" = 1 ] && armed+="${armed:+ }kernel.$k"
+    done
+    [ -n "$armed" ] || return 0
+    u=$(cat "${FD_PANIC_STATE:-/var/lib/freeze-diag/panic-arm.until}" 2>/dev/null || true)
+    if [[ "$u" =~ ^[0-9]+$ ]] && [ "$u" -gt "$(date +%s)" ] \
+        && ${FD_SYSTEMCTL:-systemctl} is-active --quiet freeze-diag-panic-arm.service >/dev/null 2>&1; then
+        msg="armed until $(date -d "@$u" '+%Y-%m-%d %H:%M'), then restored automatically"
+    else
+        msg="armed with NO working expiry (timer not running): it stays until you change it"
+    fi
+    msg="panic-on-event ($armed) $msg. A survivable lockup/oops will reboot the machine. Safe values: bash $FD_ROOT/diag-harden.sh --relax-panic"
+    echo "[$(ts_iso)] diag-start: WARNING: $msg" >> "$FD_LOGS/diag_events.log"
+    command -v notify-send >/dev/null 2>&1 && notify-send -u normal "freeze-diag: panic-on-event is armed" "$msg" >/dev/null 2>&1 || true
+    return 0
+}
+warn_panic_armed
 
 # ---- Crash detection ----
 # A "running" marker belongs to a crashed session unless its supervisor is

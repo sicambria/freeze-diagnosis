@@ -2041,6 +2041,39 @@ EOF
     test_end
 }
 
+test_panic_posture_expiry_from_context() {
+    test_start "the recorded expiry is read from the context; absent expiry stays empty"
+    source_deps
+    reset_scores
+    ANALYZE_SESSION="ps_3"
+    mkdir -p "$FD_LOGS"
+    printf 'cmdline: quiet\nkernel.panic_on_oops = 1\npanic_arm_until: 1999999999\n' > "$FD_LOGS/context_ps_3.log"
+    load_context
+    assert_eq 1999999999 "$PANIC_EXPIRY" || { test_end; return 1; }
+    printf 'cmdline: quiet\nkernel.panic_on_oops = 1\npanic_arm_until: \n' > "$FD_LOGS/context_ps_3.log"
+    load_context
+    assert_empty "$PANIC_EXPIRY" || { test_end; return 1; }
+    assert_contains "$PANIC_POSTURE" "kernel.panic_on_oops=1"
+    test_end
+}
+
+test_panic_posture_expired_before_freeze_not_blamed() {
+    test_start "a panic after the recorded expiry is not blamed on the (already restored) settings"
+    source_deps
+    reset_scores
+    ANALYZE_SESSION="ps_4"
+    mkdir -p "$FD_LOGS"
+    printf 'cmdline: quiet\nkernel.hung_task_panic = 1\npanic_arm_until: 1000\npanic_arm_timer: active\n' > "$FD_LOGS/context_ps_4.log"
+    load_context
+    KERNEL_EVIDENCE=$'INFO: task foo:1 blocked for more than 60 seconds.\nKernel panic - not syncing: hung_task'
+    analyze_panic_posture 2000
+    assert_contains "$PANIC_NOTE" "before this freeze: not the cause" || { test_end; return 1; }
+    assert_not_contains "$PANIC_NOTE" "self-inflicted" || { test_end; return 1; }
+    analyze_panic_posture 500
+    assert_contains "$PANIC_NOTE" "self-inflicted" "expiry after the freeze: still blamed"
+    test_end
+}
+
 test_panic_posture_quiet_when_safe() {
     test_start "no posture or note when panic settings are 0 or no panic happened"
     source_deps

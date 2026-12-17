@@ -36,8 +36,11 @@ setup_harden() {
     export FD_BOOST_STATE="$H_DIR/state/cpu-boost.prior"
     export FD_SUDO=mock_root
     export FD_SYSTEMCTL=mock_systemctl
+    export FD_PANIC_UNIT="$H_DIR/sysd/freeze-diag-panic-arm.service"
+    export FD_PANIC_STATE="$H_DIR/state/panic-arm.until"
+    export FD_PANIC_SCRIPT="$H_DIR/state/panic-arm.sh"
     local k
-    for k in softlockup_panic hardlockup_panic hung_task_panic panic_on_oops panic_on_warn panic; do
+    for k in softlockup_panic hardlockup_panic hung_task_panic panic_on_oops panic_on_warn panic hung_task_timeout_secs; do
         echo 0 > "$FD_PROC_SYS/kernel/$k"
     done
     echo "quiet" > "$FD_PROC_CMDLINE"
@@ -289,21 +292,209 @@ test_iommu_strict() {
 
 # ── sysctl ───────────────────────────────────────────────────────
 
-test_panic_on_lockup_sets_runtime_and_reboot_delay() {
-    test_start "--panic-on-lockup sets runtime values incl. kernel.panic=10 and persists them"
+test_panic_on_lockup_without_confirmation_arms_nothing_risky() {
+    test_start "--panic-on-lockup without confirmation keeps soft/hung/oops panics off"
     setup_harden
     write_grub 'GRUB_CMDLINE_LINUX=""'
-    apply_panic_on_lockup >/dev/null
+    local out
+    out=$(apply_panic_on_lockup 2>&1 </dev/null | strip_ansi)
+    assert_contains "$out" "Not armed" || { test_end; return 1; }
+    assert_contains "$out" "--confirm-panic" "tells how to confirm" || { test_end; return 1; }
     local k
-    for k in softlockup_panic hardlockup_panic hung_task_panic panic_on_oops; do
+    for k in softlockup_panic hung_task_panic panic_on_oops; do
+        assert_eq 0 "$(cat "$FD_PROC_SYS/kernel/$k")" "$k stays off" || { test_end; return 1; }
+    done
+    assert_eq 1 "$(cat "$FD_PROC_SYS/kernel/hardlockup_panic")" "hard lockup still armed" || { test_end; return 1; }
+    assert_eq 10 "$(cat "$FD_PROC_SYS/kernel/panic")" "kernel.panic live" || { test_end; return 1; }
+    [ ! -e "$FD_PANIC_UNIT" ] && [ ! -e "$FD_PANIC_STATE" ] || { echo "no timer without confirmation"; test_end; return 1; }
+    assert_contains "$(read_grub_cmdline LINUX)" "panic=10"
+    test_end
+}
+
+test_panic_on_lockup_confirmed_is_time_limited() {
+    test_start "confirmed --panic-on-lockup arms live, persists 0, and installs an expiring timer"
+    setup_harden
+    write_grub 'GRUB_CMDLINE_LINUX=""'
+    PANIC_CONFIRMED=true; PANIC_ARM_DAYS=3
+    local before; before=$(date +%s)
+    apply_panic_on_lockup >/dev/null 2>&1 </dev/null
+    local k
+    for k in softlockup_panic hung_task_panic panic_on_oops hardlockup_panic; do
         assert_eq 1 "$(cat "$FD_PROC_SYS/kernel/$k")" "$k live" || { test_end; return 1; }
     done
     assert_eq 10 "$(cat "$FD_PROC_SYS/kernel/panic")" "kernel.panic live" || { test_end; return 1; }
-    local f
-    f=$(cat "$FD_SYSCTL_FILE")
+    local f; f=$(cat "$FD_SYSCTL_FILE")
     assert_contains "$f" "kernel.panic=10" || { test_end; return 1; }
-    assert_contains "$f" "kernel.softlockup_panic=1" || { test_end; return 1; }
+    assert_contains "$f" "kernel.hardlockup_panic=1" || { test_end; return 1; }
+    assert_contains "$f" "kernel.softlockup_panic=0" "persisted safe, never 1" || { test_end; return 1; }
+    assert_not_contains "$f" "hung_task_panic=1" || { test_end; return 1; }
+    assert_not_contains "$f" "panic_on_oops=1" || { test_end; return 1; }
+    local until; until=$(cat "$FD_PANIC_STATE")
+    [ "$until" -ge $((before + 3*86400)) ] && [ "$until" -le $(($(date +%s) + 3*86400)) ] || { echo "expiry ~3 days ahead, got $until"; test_end; return 1; }
+    assert_contains "$(cat "$FD_PANIC_UNIT")" "ExecStart=/bin/sh \"$FD_PANIC_SCRIPT\"" || { test_end; return 1; }
+    assert_contains "$(cat "$FD_PANIC_UNIT")" "After=systemd-sysctl.service" || { test_end; return 1; }
+    assert_contains "$(cat "$H_DIR/systemctl_calls")" "enable freeze-diag-panic-arm.service" || { test_end; return 1; }
     assert_contains "$(read_grub_cmdline LINUX)" "panic=10"
+    test_end
+}
+
+test_panic_timer_script_restores_safe_values_after_expiry() {
+    test_start "the timer script restores 0, removes its record and disables itself once expired"
+    setup_harden
+    PANIC_CONFIRMED=true
+    apply_panic_on_lockup >/dev/null 2>&1 </dev/null
+    echo $(( $(date +%s) - 5 )) > "$FD_PANIC_STATE"
+    mkdir -p "$H_DIR/bin"
+    printf '#!/bin/sh\necho "sysctl $*" >> "%s/calls"\n' "$H_DIR" > "$H_DIR/bin/sysctl"
+    printf '#!/bin/sh\necho "systemctl $*" >> "%s/calls"\n' "$H_DIR" > "$H_DIR/bin/systemctl"
+    chmod +x "$H_DIR/bin/sysctl" "$H_DIR/bin/systemctl"
+    PATH="$H_DIR/bin:$PATH" sh "$FD_PANIC_SCRIPT"
+    local calls; calls=$(cat "$H_DIR/calls")
+    assert_contains "$calls" "sysctl -w kernel.softlockup_panic=0" || { test_end; return 1; }
+    assert_contains "$calls" "sysctl -w kernel.hung_task_panic=0" || { test_end; return 1; }
+    assert_contains "$calls" "sysctl -w kernel.panic_on_oops=0" || { test_end; return 1; }
+    assert_not_contains "$calls" "=1" "never arms after expiry" || { test_end; return 1; }
+    assert_contains "$calls" "systemctl disable freeze-diag-panic-arm.service" || { test_end; return 1; }
+    [ ! -e "$FD_PANIC_STATE" ] || { echo "state removed"; test_end; return 1; }
+    test_end
+}
+
+test_declined_arming_demotes_persisted_ones() {
+    test_start "declining arming rewrites previously persisted =1 panics as 0 (no indefinite arming)"
+    setup_harden
+    write_grub 'GRUB_CMDLINE_LINUX=""'
+    printf 'kernel.softlockup_panic=1\nkernel.hung_task_panic=1\nkernel.panic_on_oops=1\n' > "$FD_SYSCTL_FILE"
+    apply_panic_on_lockup >/dev/null 2>&1 </dev/null
+    local f; f=$(cat "$FD_SYSCTL_FILE")
+    assert_contains "$f" "kernel.softlockup_panic=0" || { test_end; return 1; }
+    assert_contains "$f" "kernel.hung_task_panic=0" || { test_end; return 1; }
+    assert_contains "$f" "kernel.panic_on_oops=0" || { test_end; return 1; }
+    assert_not_contains "$f" "kernel.softlockup_panic=1" || { test_end; return 1; }
+    assert_not_contains "$f" "kernel.hung_task_panic=1" || { test_end; return 1; }
+    assert_not_contains "$f" "kernel.panic_on_oops=1"
+    test_end
+}
+
+test_arm_rolls_back_when_timer_cannot_start() {
+    test_start "a timer that cannot start leaves nothing armed (live 0, 0 persisted, other settings kept)"
+    setup_harden
+    write_grub 'GRUB_CMDLINE_LINUX=""'
+    mock_systemctl_broken() { echo "systemctl $*" >> "$H_DIR/systemctl_calls"; return 1; }
+    FD_SYSTEMCTL=mock_systemctl_broken
+    SYSTEMCTL=mock_systemctl_broken
+    PANIC_CONFIRMED=true
+    local out
+    out=$(apply_panic_on_lockup 2>&1 </dev/null | strip_ansi)
+    assert_contains "$out" "nothing is armed" || { test_end; return 1; }
+    assert_not_contains "$out" "Armed until" "no false success" || { test_end; return 1; }
+    local k
+    for k in softlockup_panic hung_task_panic panic_on_oops; do
+        assert_eq 0 "$(cat "$FD_PROC_SYS/kernel/$k")" "$k never armed" || { test_end; return 1; }
+    done
+    assert_eq 1 "$(cat "$FD_PROC_SYS/kernel/hardlockup_panic")" "the user's other request is kept" || { test_end; return 1; }
+    assert_contains "$(cat "$FD_SYSCTL_FILE")" "kernel.panic=10" || { test_end; return 1; }
+    [ ! -e "$FD_PANIC_UNIT" ] && [ ! -e "$FD_PANIC_STATE" ] || { echo "timer files removed"; test_end; return 1; }
+    test_end
+}
+
+test_arm_days_bounds_apply_to_env_and_leading_zeros() {
+    test_start "FD_PANIC_ARM_DAYS and --panic-days are bounded; leading zeros are decimal"
+    setup_harden
+    assert_eq 10 "$(panic_days_norm 010)" || { test_end; return 1; }
+    assert_eq 9 "$(panic_days_norm 09)" || { test_end; return 1; }
+    assert_eq 30 "$(panic_days_norm 30)" || { test_end; return 1; }
+    local d
+    for d in 0 31 365 -1 abc "" 1e3 '$(id)'; do
+        panic_days_norm "$d" >/dev/null 2>&1 && { echo "accepted '$d'"; test_end; return 1; }
+    done
+    write_grub 'GRUB_CMDLINE_LINUX=""'
+    PANIC_CONFIRMED=true; PANIC_ARM_DAYS=365
+    local before; before=$(date +%s)
+    apply_panic_on_lockup >/dev/null 2>&1 </dev/null
+    local until; until=$(cat "$FD_PANIC_STATE")
+    [ "$until" -le $((before + 7*86400 + 5)) ] || { echo "bad env value must fall back to 7 days, got $((until-before))s"; test_end; return 1; }
+    test_end
+}
+
+test_timer_script_armed_branch_and_ceiling() {
+    test_start "the timer script arms until expiry, then restores 0; a far-future record is capped at 30 days"
+    setup_harden
+    PANIC_CONFIRMED=true
+    apply_panic_on_lockup >/dev/null 2>&1 </dev/null
+    mkdir -p "$H_DIR/bin"
+    printf '#!/bin/sh\necho "sysctl $*" >> "%s/calls"\n' "$H_DIR" > "$H_DIR/bin/sysctl"
+    printf '#!/bin/sh\necho "systemctl $*" >> "%s/calls"\n' "$H_DIR" > "$H_DIR/bin/systemctl"
+    printf '#!/bin/sh\necho "sleep $*" >> "%s/calls"\nexec /bin/sleep 1\n' "$H_DIR" > "$H_DIR/bin/sleep"
+    chmod +x "$H_DIR/bin/sysctl" "$H_DIR/bin/systemctl" "$H_DIR/bin/sleep"
+    echo $(( $(date +%s) + 2 )) > "$FD_PANIC_STATE"
+    PATH="$H_DIR/bin:$PATH" sh "$FD_PANIC_SCRIPT"
+    local calls; calls=$(cat "$H_DIR/calls")
+    assert_contains "$calls" "sysctl -w kernel.hung_task_panic=1" "armed while before expiry" || { test_end; return 1; }
+    assert_contains "$calls" "sleep 30" || { test_end; return 1; }
+    assert_contains "$calls" "sysctl -w kernel.hung_task_panic=0" "restored after expiry" || { test_end; return 1; }
+    [ ! -e "$FD_PANIC_STATE" ] || { echo "state removed"; test_end; return 1; }
+    # ceiling: the script text caps whatever the record says
+    assert_contains "$(cat "$FD_PANIC_SCRIPT")" "30 * 86400" || { test_end; return 1; }
+    test_end
+}
+
+test_fix_all_does_not_arm_without_confirmation() {
+    test_start "--fix-all never arms the timed panics without a confirmation"
+    setup_harden
+    write_grub 'GRUB_CMDLINE_LINUX=""'
+    apply_fix_all >/dev/null 2>&1 </dev/null
+    local k
+    for k in softlockup_panic hung_task_panic panic_on_oops; do
+        assert_eq 0 "$(cat "$FD_PROC_SYS/kernel/$k")" "$k stays off" || { test_end; return 1; }
+    done
+    [ ! -e "$FD_PANIC_STATE" ] || { echo "no timer"; test_end; return 1; }
+    test_end
+}
+
+test_panic_flags_validated() {
+    test_start "--panic-days must be 1..30; --confirm-panic sets the confirmation"
+    setup_harden
+    local rc=0
+    (parse_panic_flags --panic-days=45 >/dev/null 2>&1) && rc=0 || rc=$?
+    assert_eq 1 "$rc" "out-of-range days rejected" || { test_end; return 1; }
+    (parse_panic_flags --panic-days=abc >/dev/null 2>&1) && rc=0 || rc=$?
+    assert_eq 1 "$rc" "non-numeric days rejected" || { test_end; return 1; }
+    parse_panic_flags --panic-days=14 --confirm-panic
+    assert_eq 14 "$PANIC_ARM_DAYS" || { test_end; return 1; }
+    assert_eq true "$PANIC_CONFIRMED"
+    test_end
+}
+
+test_relax_panic_removes_timer() {
+    test_start "--relax-panic removes the unit, script and expiry record"
+    setup_harden
+    write_grub 'GRUB_CMDLINE_LINUX=""'
+    PANIC_CONFIRMED=true
+    apply_panic_on_lockup >/dev/null 2>&1 </dev/null
+    [ -e "$FD_PANIC_UNIT" ] && [ -e "$FD_PANIC_STATE" ] || { echo "timer present first"; test_end; return 1; }
+    apply_relax_panic >/dev/null 2>&1
+    [ ! -e "$FD_PANIC_UNIT" ] && [ ! -e "$FD_PANIC_STATE" ] && [ ! -e "$FD_PANIC_SCRIPT" ] || { echo "timer gone"; test_end; return 1; }
+    assert_eq 0 "$(cat "$FD_PROC_SYS/kernel/softlockup_panic")" "live back to 0" || { test_end; return 1; }
+    assert_contains "$(cat "$H_DIR/systemctl_calls")" "disable --now freeze-diag-panic-arm.service"
+    test_end
+}
+
+test_status_reports_expiry_or_missing_expiry() {
+    test_start "--status flags armed panics with their expiry, or with no expiry"
+    setup_harden
+    echo 1 > "$FD_PROC_SYS/kernel/hung_task_panic"
+    local out
+    out=$(show_status 2>&1 | strip_ansi)
+    assert_contains "$out" "NO working expiry" || { test_end; return 1; }
+    assert_contains "$out" "--relax-panic" || { test_end; return 1; }
+    mkdir -p "$H_DIR/state"; echo $(( $(date +%s) + 86400 )) > "$FD_PANIC_STATE"
+    out=$(show_status 2>&1 | strip_ansi)
+    assert_contains "$out" "armed until" || { test_end; return 1; }
+    assert_not_contains "$out" "NO working expiry" || { test_end; return 1; }
+    FD_SYSTEMCTL=mock_systemctl_inactive; SYSTEMCTL=mock_systemctl_inactive
+    mock_systemctl_inactive() { return 3; }
+    out=$(show_status 2>&1 | strip_ansi)
+    assert_contains "$out" "NO working expiry" "recorded expiry without a running timer is not trusted"
     test_end
 }
 
@@ -312,8 +503,9 @@ test_missing_sysctl_key_skipped_not_fatal() {
     setup_harden
     write_grub 'GRUB_CMDLINE_LINUX=""'
     rm -f "$FD_PROC_SYS/kernel/hung_task_panic"
+    PANIC_CONFIRMED=true
     local out
-    out=$(apply_panic_on_lockup 2>&1 | strip_ansi)
+    out=$(apply_panic_on_lockup 2>&1 </dev/null | strip_ansi)
     assert_contains "$out" "kernel.hung_task_panic is not available" || { test_end; return 1; }
     assert_eq 1 "$(cat "$FD_PROC_SYS/kernel/panic_on_oops")" "later keys still applied" || { test_end; return 1; }
     assert_not_contains "$(cat "$FD_SYSCTL_FILE")" "hung_task_panic" "unavailable key not persisted" || { test_end; return 1; }
@@ -335,9 +527,10 @@ test_sysctl_file_rewritten_not_appended() {
     test_start "persist file is rewritten whole (no growth across toggles)"
     setup_harden
     write_grub 'GRUB_CMDLINE_LINUX=""'
-    apply_panic_on_lockup >/dev/null
+    PANIC_CONFIRMED=true
+    apply_panic_on_lockup >/dev/null </dev/null
     apply_relax_panic >/dev/null
-    apply_panic_on_lockup >/dev/null
+    apply_panic_on_lockup >/dev/null </dev/null
     apply_relax_panic >/dev/null
     local n
     n=$(grep -c '^kernel\.softlockup_panic' "$FD_SYSCTL_FILE")
@@ -350,7 +543,9 @@ test_relax_panic_reverses_runtime_and_file() {
     test_start "--relax-panic reverses live values and the persisted file"
     setup_harden
     write_grub 'GRUB_CMDLINE_LINUX=""'
-    apply_panic_on_lockup >/dev/null
+    PANIC_CONFIRMED=true
+    apply_panic_on_lockup >/dev/null </dev/null
+    assert_eq 1 "$(cat "$FD_PROC_SYS/kernel/softlockup_panic")" "armed first, so relax is meaningful" || { test_end; return 1; }
     apply_relax_panic >/dev/null
     local k
     for k in softlockup_panic hardlockup_panic hung_task_panic panic_on_oops; do
@@ -556,13 +751,13 @@ test_dry_run_requires_persisted_sysctl() {
     setup_harden
     write_grub 'GRUB_CMDLINE_LINUX_DEFAULT="amdgpu.lockup_timeout=10000 amdgpu.gpu_recovery=1 processor.max_cstate=1 idle=nomwait nvme_core.default_ps_max_latency_us=0 panic=10"'
     local k
-    for k in softlockup_panic hardlockup_panic hung_task_panic panic_on_oops; do echo 1 > "$FD_PROC_SYS/kernel/$k"; done
+    echo 1 > "$FD_PROC_SYS/kernel/hardlockup_panic"
     echo 10 > "$FD_PROC_SYS/kernel/panic"
     local out
     out=$(dry_run 2>&1 | strip_ansi)
     assert_not_contains "$out" "already fully hardened" || { test_end; return 1; }
     assert_contains "$out" "not persisted" || { test_end; return 1; }
-    printf '%s\n' kernel.softlockup_panic=1 kernel.hardlockup_panic=1 kernel.hung_task_panic=1 kernel.panic_on_oops=1 kernel.panic=10 > "$FD_SYSCTL_FILE"
+    printf '%s\n' kernel.hardlockup_panic=1 kernel.panic=10 > "$FD_SYSCTL_FILE"
     out=$(dry_run 2>&1 | strip_ansi)
     assert_contains "$out" "already fully hardened"
     test_end

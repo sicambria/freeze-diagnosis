@@ -207,7 +207,7 @@ body_marker_context() {
     hermetic_setup
     make_collector heartbeat "$BODY_LOOP"
     start_supervisor
-    wait_for 'ls "$FD_LOGS"/sessions/*_*.session >/dev/null 2>&1 && ls "$FD_LOGS"/context_*.log >/dev/null 2>&1'
+    wait_for 'ls "$FD_LOGS"/sessions/*_*.session >/dev/null 2>&1 && grep -qs "=== END CONTEXT ===" "$FD_LOGS"/context_*.log'
     local sf; sf=$(ls "$FD_LOGS"/sessions/*_*.session | head -1)
     assert_contains "$(cat "$sf")" '"status": "running"'
     assert_contains "$(cat "$sf")" "\"pid\": $SUP_PID"
@@ -219,6 +219,52 @@ body_marker_context() {
 test_session_marker_context_and_session_id() {
     test_start "session marker, context snapshot and session.id are written"
     run_body body_marker_context
+    test_end
+}
+
+body_panic_armed_no_expiry_warning() {
+    hermetic_setup
+    make_collector heartbeat "$BODY_LOOP"
+    mkdir -p "$TEST_DIR/psys/kernel"
+    echo 1 > "$TEST_DIR/psys/kernel/panic_on_oops"
+    echo 0 > "$TEST_DIR/psys/kernel/softlockup_panic"
+    echo 0 > "$TEST_DIR/psys/kernel/hung_task_panic"
+    export FD_PROC_SYS="$TEST_DIR/psys"
+    export FD_PANIC_STATE="$TEST_DIR/none.until"
+    export FD_SYSTEMCTL=true
+    start_supervisor
+    wait_for 'grep -q "panic-on-event" "$FD_LOGS/diag_events.log" 2>/dev/null'
+    assert_contains "$(cat "$FD_LOGS/diag_events.log")" "NO working expiry"
+    kill -TERM "$SUP_PID"; wait "$SUP_PID" || true
+}
+test_panic_armed_without_expiry_is_flagged() {
+    test_start "an armed setting with no expiry record is flagged as having no working expiry"
+    run_body body_panic_armed_no_expiry_warning
+    test_end
+}
+
+body_panic_armed_warning() {
+    hermetic_setup
+    make_collector heartbeat "$BODY_LOOP"
+    mkdir -p "$TEST_DIR/psys/kernel"
+    echo 1 > "$TEST_DIR/psys/kernel/hung_task_panic"
+    echo 0 > "$TEST_DIR/psys/kernel/softlockup_panic"
+    echo 0 > "$TEST_DIR/psys/kernel/panic_on_oops"
+    export FD_PROC_SYS="$TEST_DIR/psys"
+    export FD_PANIC_STATE="$TEST_DIR/panic.until"
+    export FD_SYSTEMCTL=true
+    local until=$(( $(date +%s) + 86400 ))
+    echo "$until" > "$FD_PANIC_STATE"
+    start_supervisor
+    wait_for 'grep -q "panic-on-event" "$FD_LOGS/diag_events.log" 2>/dev/null && grep -qs "=== END CONTEXT ===" "$FD_LOGS"/context_*.log'
+    assert_contains "$(cat "$FD_LOGS/diag_events.log")" "WARNING: panic-on-event (kernel.hung_task_panic) armed until"
+    assert_contains "$(cat "$FD_LOGS/diag_events.log")" "--relax-panic"
+    assert_contains "$(cat "$FD_LOGS"/context_*.log)" "panic_arm_until: $until"
+    kill -TERM "$SUP_PID"; wait "$SUP_PID" || true
+}
+test_panic_armed_warning_and_expiry_recorded() {
+    test_start "an armed panic-on-event setting is warned about at start and its expiry recorded"
+    run_body body_panic_armed_warning
     test_end
 }
 

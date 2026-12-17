@@ -7,7 +7,9 @@
 #   diag-harden.sh --status                          Show current kernel params
 #   diag-harden.sh --enable-amdgpu-recovery          Fix GPU lockup timeout + recovery
 #   diag-harden.sh --disable-nvme-power-save          Fix NVMe latency on power transitions
-#   diag-harden.sh --panic-on-lockup                  Kernel panics instead of hanging
+#   diag-harden.sh --panic-on-lockup [--panic-days=N] [--confirm-panic]
+#                                                     Kernel panics instead of hanging; the lockup/hung-task/oops
+#                                                     panics are TIME-LIMITED (default 7, max 30 days) and need your confirmation
 #   diag-harden.sh --disable-deep-cstates              Fix Ryzen deep C-state/SMM lockups
 #   diag-harden.sh --fix-all                          Apply all four above
 #   diag-harden.sh --dry-run                          Show what --fix-all would do, no changes
@@ -23,6 +25,7 @@
 # Testing hooks (all default to the real system paths): FD_GRUB_FILE,
 # FD_SYSCTL_FILE, FD_SYSCTL_FILE_LEGACY, FD_SYSCTL_CONF, FD_PROC_SYS,
 # FD_PROC_CMDLINE, FD_GRUB_DROPIN_DIR, FD_BOOST_PATH, FD_BOOST_UNIT, FD_BOOST_STATE, FD_SYSTEMCTL,
+# FD_PANIC_UNIT, FD_PANIC_STATE, FD_PANIC_SCRIPT, FD_PANIC_ARM_DAYS,
 # FD_SUDO (command prefix used for privileged operations; empty = run directly).
 
 # Strict mode only when executed; sourcing (tests) must not alter the caller.
@@ -71,6 +74,24 @@ BOOST_PATH="${FD_BOOST_PATH:-/sys/devices/system/cpu/cpufreq/boost}"
 BOOST_UNIT="${FD_BOOST_UNIT:-/etc/systemd/system/disable-cpu-boost.service}"
 BOOST_STATE="${FD_BOOST_STATE:-/var/lib/freeze-diag/cpu-boost.prior}"
 SYSTEMCTL="${FD_SYSTEMCTL:-systemctl}"
+# Panic-on-event settings that can reboot the machine on survivable events are
+# armed only for a limited time, enforced by a root-owned unit + script.
+PANIC_UNIT="${FD_PANIC_UNIT:-/etc/systemd/system/freeze-diag-panic-arm.service}"
+PANIC_STATE="${FD_PANIC_STATE:-/var/lib/freeze-diag/panic-arm.until}"
+PANIC_SCRIPT="${FD_PANIC_SCRIPT:-/var/lib/freeze-diag/panic-arm.sh}"
+PANIC_MAX_DAYS=30
+# Normalise a day count to 1..PANIC_MAX_DAYS (leading zeros are decimal);
+# prints it, or fails when it is not such a number.
+panic_days_norm() {
+    local d="$1"
+    [[ "$d" =~ ^[0-9]{1,4}$ ]] || return 1
+    d=$((10#$d))
+    [ "$d" -ge 1 ] && [ "$d" -le "$PANIC_MAX_DAYS" ] || return 1
+    echo "$d"
+}
+PANIC_ARM_DAYS=$(panic_days_norm "${FD_PANIC_ARM_DAYS:-7}") || PANIC_ARM_DAYS=7
+PANIC_CONFIRMED=false
+PANIC_TIMED_KEYS=(kernel.softlockup_panic kernel.hung_task_panic kernel.panic_on_oops)
 
 GRUB_UPDATED=false
 GRUB_MANUAL=()          # params that could not be written (no /etc/default/grub)
@@ -653,16 +674,23 @@ show_status() {
 
     local key panic_armed=false
     for key in kernel.softlockup_panic kernel.hardlockup_panic kernel.hung_task_panic kernel.panic_on_oops kernel.panic; do
-        local want="1"
+        local want="1" timed=false
         [ "$key" = "kernel.panic" ] && want="10"
+        case "$key" in kernel.softlockup_panic|kernel.hung_task_panic|kernel.panic_on_oops) timed=true; want="0" ;; esac
         if ! sysctl_exists "$key"; then
             info "${BOLD}${key}${NC} = (not available on this kernel)"
             continue
         fi
         val=$(read_sysctl_val "$key" | head -1)
-        if [ "$val" = "$want" ]; then
-            ok "${BOLD}${key}${NC} = ${GREEN}${val}${NC}"
-            case "$key" in kernel.softlockup_panic|kernel.hung_task_panic|kernel.panic_on_oops) panic_armed=true ;; esac
+        if [ "$timed" = true ] && [ "$val" = "1" ]; then
+            panic_armed=true
+            warn "${BOLD}${key}${NC} = ${RED}1${NC}  (ARMED: can reboot on a survivable event; safe value: 0)"
+        elif [ "$val" = "$want" ]; then
+            if [ "$timed" = true ]; then
+                ok "${BOLD}${key}${NC} = ${GREEN}0${NC} (safe)"
+            else
+                ok "${BOLD}${key}${NC} = ${GREEN}${val}${NC}"
+            fi
         elif [ -n "$val" ]; then
             warn "${BOLD}${key}${NC} = ${RED}${val}${NC}  (hardened value: ${want})"
         else
@@ -670,7 +698,17 @@ show_status() {
         fi
     done
 
-    $panic_armed && info "Panic-on-event is armed (diagnostic posture): survivable lockups/oops reboot the box. Safe values: $0 --relax-panic"
+    if [ "$panic_armed" = true ]; then
+        local until_epoch
+        until_epoch=$(panic_expiry)
+        if [ -n "$until_epoch" ] && [ "$until_epoch" -gt "$(date +%s)" ] \
+            && $SYSTEMCTL is-active --quiet freeze-diag-panic-arm.service > /dev/null 2>&1; then
+            warn "Panic-on-event is armed until ${BOLD}$(date -d "@$until_epoch" '+%Y-%m-%d %H:%M')${NC}, then restored to safe values automatically."
+        else
+            warn "Panic-on-event is armed with ${RED}NO working expiry${NC}: it stays until changed (set outside freeze-diag, or the timer is not running)."
+        fi
+        info "Restore safe values now: $0 --relax-panic"
+    fi
 
     echo ""
     echo -e "${BOLD}Runtime hardware posture:${NC}"
@@ -856,6 +894,179 @@ apply_iommu_strict() {
         "iommu.strict=1"
 }
 
+# Expiry epoch of the current arming ("" when there is no valid record).
+panic_expiry() {
+    local u=""
+    [ -r "$PANIC_STATE" ] && u=$(cat "$PANIC_STATE" 2>/dev/null || true)
+    [[ "$u" =~ ^[0-9]+$ ]] && echo "$u"
+    return 0
+}
+
+# Cancel the timed arming: stop and remove the unit, script and expiry record.
+remove_panic_timer() {
+    run_root $SYSTEMCTL disable --now freeze-diag-panic-arm.service > /dev/null 2>&1 || true
+    run_root rm -f "$PANIC_UNIT" "$PANIC_STATE" "$PANIC_SCRIPT"
+    run_root $SYSTEMCTL daemon-reload > /dev/null 2>&1 || true
+    info "Time-limited panic arming removed"
+}
+
+# Warn, then ask the user to confirm. Returns 1 (and arms nothing) unless the
+# user confirmed: by typing "arm" on a terminal, or with --confirm-panic.
+confirm_panic_arm() {
+    local hung
+    hung=$(read_sysctl_val kernel.hung_task_timeout_secs | head -1)
+    echo ""
+    echo -e "  ${RED}${BOLD}Please read before arming panic-on-event${NC}"
+    echo -e "  With these three settings on, the kernel ${BOLD}reboots the machine${NC} (after 10s) on:"
+    echo -e "    - a soft lockup (a CPU stuck in the kernel)          ${BOLD}kernel.softlockup_panic${NC}"
+    echo -e "    - a hung task (blocked more than ${hung:-60}s)               ${BOLD}kernel.hung_task_panic${NC}"
+    echo -e "    - any kernel oops, even in a driver the system survives ${BOLD}kernel.panic_on_oops${NC}"
+    echo -e "  These events are often harmless and pass on their own. Each reboot loses"
+    echo -e "  unsaved work in open applications, and repeated events can cause reboot loops."
+    echo -e "  It helps only while you are actively trying to capture a freeze."
+    echo -e "  Safeguards: the arming ${BOLD}expires by itself${NC} (also across reboots) and safe"
+    echo -e "  values (0) are restored; ${BOLD}$0 --status${NC} shows the expiry and"
+    echo -e "  ${BOLD}$0 --relax-panic${NC} cancels it at any time."
+    echo ""
+    if [ "$PANIC_CONFIRMED" = true ]; then
+        info "Confirmed with --confirm-panic: arming for ${PANIC_ARM_DAYS} day(s)."
+        return 0
+    fi
+    if [ ! -t 0 ]; then
+        warn "Not armed: this choice needs your confirmation."
+        info "Run it from a terminal, or add ${BOLD}--confirm-panic${NC} [--panic-days=N] to confirm explicitly."
+        return 1
+    fi
+    local d answer
+    echo -ne "${BOLD}Arm for how many days? [1-${PANIC_MAX_DAYS}, default ${PANIC_ARM_DAYS}]${NC} "
+    read -r d || d=""
+    if [ -n "$d" ]; then
+        if d=$(panic_days_norm "$d"); then
+            PANIC_ARM_DAYS="$d"
+        else
+            info "Not a number from 1 to ${PANIC_MAX_DAYS}: not armed."
+            return 1
+        fi
+    fi
+    echo -ne "${BOLD}Type 'arm' to arm panic-on-event for ${PANIC_ARM_DAYS} day(s), anything else to skip:${NC} "
+    read -r answer || answer=""
+    if [ "$answer" != "arm" ]; then
+        info "Not armed. Safe values stay in place."
+        return 1
+    fi
+    return 0
+}
+
+# Entries a previous release persisted as 1 would keep the panic armed
+# forever: rewrite them as 0 (live values are left alone).
+demote_persisted_timed_keys() {
+    local -A SYSCTL_PERSISTED=()
+    local k
+    sysctl_read_file "$SYSCTL_FILE_LEGACY"
+    sysctl_read_file "$SYSCTL_FILE"
+    for k in "${PANIC_TIMED_KEYS[@]}"; do
+        if [ "${SYSCTL_PERSISTED[$k]:-}" = "1" ]; then
+            SYSCTL_ENTRIES+=("${k}=0")
+            info "${BOLD}${k}=1${NC} was persisted without expiry: persisting 0 instead"
+        fi
+    done
+}
+
+# Roll back a half-finished arming without touching the other queued sysctl
+# entries: timer removed, live values back to 0, 0 persisted.
+abort_panic_arm() {
+    local key
+    warn "$1"
+    remove_panic_timer
+    for key in "${PANIC_TIMED_KEYS[@]}"; do
+        sysctl_exists "$key" || continue
+        run_root sysctl -w "${key}=0" > /dev/null 2>&1 || true
+        SYSCTL_ENTRIES+=("${key}=0")
+    done
+    info "Not armed; safe values restored."
+    return 1
+}
+
+# Arm the three timed keys until now + PANIC_ARM_DAYS. The timer is installed
+# and verified running BEFORE any live value is set, so an armed value never
+# exists without an expiry. They are persisted as 0 and re-armed at boot by the
+# unit, which also restores 0 at expiry.
+arm_panic_timed() {
+    if ! confirm_panic_arm; then
+        demote_persisted_timed_keys
+        return 1
+    fi
+    local key i until_epoch tmp script_body days
+    days=$(panic_days_norm "$PANIC_ARM_DAYS") || days=7
+    PANIC_ARM_DAYS="$days"
+    until_epoch=$(( $(date +%s) + days * 86400 ))
+
+    run_root mkdir -p "$(dirname "$PANIC_STATE")" "$(dirname "$PANIC_SCRIPT")"
+    tmp=$(make_tmp)
+    script_body=$(cat <<'SCRIPTEOF'
+#!/bin/sh
+# Managed by freeze-diag diag-harden.sh. Arms panic-on-event only until the
+# expiry epoch in the state file (never more than 30 days from now, whatever
+# the file says), then restores safe values and disables itself.
+state=@STATE@
+set_all() {
+    for k in kernel.softlockup_panic kernel.hung_task_panic kernel.panic_on_oops; do
+        sysctl -w "$k=$1" > /dev/null 2>&1 || true
+    done
+}
+u=$(cat "$state" 2>/dev/null || echo 0)
+case "$u" in ''|*[!0-9]*) u=0 ;; esac
+max=$(( $(date +%s) + 30 * 86400 ))
+[ "$u" -le "$max" ] || u=$max
+if [ "$u" -gt "$(date +%s)" ]; then
+    set_all 1
+    while [ "$(date +%s)" -lt "$u" ]; do sleep 30; done
+fi
+set_all 0
+rm -f "$state"
+systemctl disable freeze-diag-panic-arm.service > /dev/null 2>&1 || true
+SCRIPTEOF
+)
+    script_body="${script_body//@STATE@/"${PANIC_STATE@Q}"}"
+    echo "$until_epoch" > "$tmp"
+    install_root_file "$tmp" "$PANIC_STATE" 0644 || { rm -f "$tmp"; abort_panic_arm "Could not record the expiry"; return 1; }
+    printf '%s\n' "$script_body" > "$tmp"
+    install_root_file "$tmp" "$PANIC_SCRIPT" 0755 || { rm -f "$tmp"; abort_panic_arm "Could not install $PANIC_SCRIPT"; return 1; }
+    cat > "$tmp" <<UNITEOF
+[Unit]
+Description=Time-limited panic-on-event arming (freeze-diag harden)
+After=systemd-sysctl.service
+
+[Service]
+Type=simple
+ExecStart=/bin/sh "${PANIC_SCRIPT}"
+
+[Install]
+WantedBy=multi-user.target
+UNITEOF
+    install_root_file "$tmp" "$PANIC_UNIT" 0644 || { rm -f "$tmp"; abort_panic_arm "Could not install $PANIC_UNIT"; return 1; }
+    rm -f "$tmp"
+    run_root $SYSTEMCTL daemon-reload > /dev/null 2>&1 || true
+    if ! run_root $SYSTEMCTL enable freeze-diag-panic-arm.service > /dev/null 2>&1 \
+        || ! run_root $SYSTEMCTL restart freeze-diag-panic-arm.service > /dev/null 2>&1 \
+        || ! $SYSTEMCTL is-active --quiet freeze-diag-panic-arm.service > /dev/null 2>&1; then
+        abort_panic_arm "The expiry timer could not be started, so nothing is armed (an armed setting without an expiry is never left behind)"
+        return 1
+    fi
+
+    for key in "${PANIC_TIMED_KEYS[@]}"; do
+        set_sysctl_key "$key" "1" "Panic on ${key#kernel.} (time-limited)"
+    done
+    for i in "${!SYSCTL_ENTRIES[@]}"; do
+        case "${SYSCTL_ENTRIES[$i]}" in
+            kernel.softlockup_panic=1|kernel.hung_task_panic=1|kernel.panic_on_oops=1)
+                SYSCTL_ENTRIES[$i]="${SYSCTL_ENTRIES[$i]%=1}=0" ;;
+        esac
+    done
+    ok "Armed until ${BOLD}$(date -d "@$until_epoch" '+%Y-%m-%d %H:%M')${NC} (${PANIC_ARM_DAYS} day(s)); safe values return automatically"
+    info "Cancel earlier: $0 --relax-panic"
+}
+
 apply_relax_panic() {
     header "Relax: panic-on-lockup posture → recover instead of reboot"
     echo -e "  The inverse of --panic-on-lockup. Once the system has proven"
@@ -873,30 +1084,30 @@ apply_relax_panic() {
     set_sysctl_key "kernel.panic_on_oops"  "0"  "Contain oops without panicking"
     set_sysctl_key "kernel.panic_on_warn"  "0"  "Log WARN() without panicking"
     install_sysctl_file
+    remove_panic_timer
     info "Re-arm diagnostics anytime with: $0 --panic-on-lockup"
 }
 
 apply_panic_on_lockup() {
     header "Fix: Kernel Panic on Lockup"
     echo -e  "  Makes the kernel panic (then reboot after 10s) instead of"
-    echo -e  "  hanging frozen when a lockup is detected."
+    echo -e  "  hanging frozen, so a freeze leaves a record behind."
     echo -e  ""
-    echo -e  "  ${BOLD}kernel.softlockup_panic=1${NC}  — panic on soft lockup"
-    echo -e  "  ${BOLD}kernel.hardlockup_panic=1${NC}  — panic on hard lockup"
-    echo -e  "  ${BOLD}kernel.hung_task_panic=1${NC}   — panic on hung task"
-    echo -e  "  ${BOLD}kernel.panic_on_oops=1${NC}    — panic on kernel oops"
+    echo -e  "  ${BOLD}kernel.hardlockup_panic=1${NC}  — panic on hard lockup (a real hang; persisted)"
     echo -e  "  ${BOLD}kernel.panic=10${NC}           — reboot 10s after panic (live + persisted)"
     echo -e  "  ${BOLD}panic=10${NC}                   — same for early-boot panics (GRUB)"
+    echo -e  "  Only with your confirmation, and only for a limited time (never indefinitely):"
+    echo -e  "  ${BOLD}kernel.softlockup_panic=1${NC}  — panic on soft lockup"
+    echo -e  "  ${BOLD}kernel.hung_task_panic=1${NC}   — panic on hung task"
+    echo -e  "  ${BOLD}kernel.panic_on_oops=1${NC}    — panic on kernel oops"
     echo ""
 
     echo -e "${BOLD}Runtime sysctl settings (live immediately):${NC}"
     SYSCTL_ENTRIES=()
     # The reboot delay goes first: a panic with the default delay of 0 hangs
     set_sysctl_key "kernel.panic" "10" "Reboot 10s after a kernel panic"
-    set_sysctl_key "kernel.softlockup_panic" "1" "Panic on soft lockup"
     set_sysctl_key "kernel.hardlockup_panic" "1" "Panic on hard lockup (NMI watchdog)"
-    set_sysctl_key "kernel.hung_task_panic" "1"  "Panic on hung task (D-state stuck)"
-    set_sysctl_key "kernel.panic_on_oops"  "1"  "Panic on kernel oops"
+    arm_panic_timed || true
     install_sysctl_file
 
     echo ""
@@ -1012,7 +1223,7 @@ dry_run() {
     local key k v cur
     local -A SYSCTL_PERSISTED=()
     sysctl_read_file "$SYSCTL_FILE"
-    for key in "kernel.softlockup_panic=1" "kernel.hardlockup_panic=1" "kernel.hung_task_panic=1" "kernel.panic_on_oops=1" "kernel.panic=10"; do
+    for key in "kernel.hardlockup_panic=1" "kernel.panic=10"; do
         k="${key%=*}"
         v="${key#*=}"
         if ! sysctl_exists "$k"; then
@@ -1036,6 +1247,13 @@ dry_run() {
         warn "legacy ${SYSCTL_FILE_LEGACY} would be migrated and removed"
         has_changes=true
     fi
+    for k in "${PANIC_TIMED_KEYS[@]}"; do
+        if [ "${SYSCTL_PERSISTED[$k]:-}" = "1" ]; then
+            warn "${BOLD}${k}=1${NC} persisted without expiry in ${SYSCTL_FILE} → would be rewritten as 0"
+            has_changes=true
+        fi
+    done
+    info "softlockup/hung_task/oops panics: --fix-all would ask for your confirmation and arm them for ${PANIC_ARM_DAYS} day(s) only"
     dry_param "panic=10"
     echo ""
 
@@ -1062,9 +1280,12 @@ show_help() {
     echo "  --enable-amdgpu-recovery  Set amdgpu.lockup_timeout=10000 + amdgpu.gpu_recovery=1"
     echo "  --disable-nvme-power-save Set nvme_core.default_ps_max_latency_us=0"
     echo "  --disable-deep-cstates    Add processor.max_cstate=1 + idle=nomwait (Ryzen)"
-    echo "  --panic-on-lockup         Set softlockup_panic=1, hardlockup_panic=1,"
-    echo "                            hung_task_panic=1, panic_on_oops=1, kernel.panic=10"
-    echo "                            (sysctl live + persisted), panic=10 (GRUB)"
+    echo "  --panic-on-lockup         Set hardlockup_panic=1, kernel.panic=10 (live + persisted),"
+    echo "                            panic=10 (GRUB). With your confirmation it also arms"
+    echo "                            softlockup_panic, hung_task_panic and panic_on_oops for"
+    echo "                            a LIMITED time (default 7 days, max ${PANIC_MAX_DAYS}); they then"
+    echo "                            return to 0 by themselves. Non-interactive use needs"
+    echo "                            --confirm-panic [--panic-days=N]."
     echo "  --fix-all                 Apply all four above (with confirmation prompt)"
     echo "  --dry-run                 Show what --fix-all would do without changing anything"
     echo ""
@@ -1097,7 +1318,23 @@ run_grub_action() {
     print_next_steps
 }
 
+parse_panic_flags() {
+    local a d
+    for a in "$@"; do
+        case "$a" in
+            --confirm-panic) PANIC_CONFIRMED=true ;;
+            --panic-days=*)
+                if ! d=$(panic_days_norm "${a#*=}"); then
+                    warn "--panic-days must be a number from 1 to ${PANIC_MAX_DAYS}"
+                    exit 1
+                fi
+                PANIC_ARM_DAYS="$d" ;;
+        esac
+    done
+}
+
 main() {
+    parse_panic_flags "${@:2}"
     case "${1:-}" in
         --status)
             show_status

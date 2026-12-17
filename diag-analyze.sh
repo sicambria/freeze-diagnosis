@@ -406,6 +406,8 @@ THERMAL_INFO=""
 CONTEXT_NOTE=""
 PANIC_POSTURE=""   # panic-on-event settings armed in the analysed session
 PANIC_NOTE=""      # set when a panic follows an event those settings escalate
+PANIC_EXPIRY=""    # epoch at which freeze-diag restores safe values ("" = none recorded)
+PANIC_TIMER=""     # state of its expiry timer when the session started ("" = not recorded)
 GPU_EVIDENCE=""
 OOM_EVIDENCE=""
 NVME_EVIDENCE=""
@@ -415,7 +417,7 @@ reset_analysis_state() {
     SCORE_THERMAL=0; SCORE_LEAK=0; SCORE_KERNEL=0
     GPU_POWER_ANOMALY=0; PROCESS_TRIGGER=""
     KERNEL_EVIDENCE=""; PSTORE_INFO=""; CPU_FREQ_INFO=""; CONTEXT_INFO=""; MCE_NEXT_BOOT=""; POWER_INFO=""
-    THERMAL_INFO=""; CONTEXT_NOTE=""; PANIC_POSTURE=""; PANIC_NOTE=""
+    THERMAL_INFO=""; CONTEXT_NOTE=""; PANIC_POSTURE=""; PANIC_NOTE=""; PANIC_EXPIRY=""; PANIC_TIMER=""
     GPU_EVIDENCE=""; OOM_EVIDENCE=""; NVME_EVIDENCE=""
 }
 
@@ -684,11 +686,16 @@ analyze_cpu_freq() {
 # the cmdline). hardlockup_panic is left out: a hard lockup is a real hang.
 panic_posture_from_context() {
     local ctx="$1" k v cmd w
-    PANIC_POSTURE=""
+    PANIC_POSTURE=""; PANIC_EXPIRY=""; PANIC_TIMER=""
     for k in softlockup_panic hung_task_panic panic_on_oops panic_on_warn; do
         v=$(grep -a -m1 "^kernel\.$k = " "$ctx" 2>/dev/null || true)
         [ "${v##*= }" = 1 ] && PANIC_POSTURE+="${PANIC_POSTURE:+ }kernel.$k=1"
     done
+    v=$(grep -a -m1 '^panic_arm_until: ' "$ctx" 2>/dev/null || true)
+    v=${v##*: }
+    [[ "$v" =~ ^[0-9]+$ ]] && PANIC_EXPIRY="$v"
+    v=$(grep -a -m1 '^panic_arm_timer: ' "$ctx" 2>/dev/null || true)
+    PANIC_TIMER=${v##*: }
     cmd=$(grep -a -m1 '^cmdline' "$ctx" 2>/dev/null || true)
     for w in oops=panic panic_on_warn=1 softlockup_panic=1 hung_task_panic=1; do
         case " $cmd " in *" $w "*) PANIC_POSTURE+="${PANIC_POSTURE:+ }cmdline:$w" ;; esac
@@ -699,8 +706,16 @@ panic_posture_from_context() {
 # Plain call (sets PANIC_NOTE) after analyze_kernel_faults: a "Kernel panic"
 # preceded by the very event an armed setting escalates is self-inflicted.
 analyze_panic_posture() {
+    local freeze_ts="${1:-}"
     PANIC_NOTE=""
     [ -n "$PANIC_POSTURE" ] || return 0
+    # The snapshot is taken at session start: a recorded expiry before the
+    # freeze means the settings were already restored and cannot be the cause.
+    if [ -n "$freeze_ts" ] && [ -n "$PANIC_EXPIRY" ] && [ "$PANIC_EXPIRY" -lt "$freeze_ts" ] \
+        && { [ -z "$PANIC_TIMER" ] || [ "$PANIC_TIMER" = active ]; }; then
+        PANIC_NOTE="  Armed at session start but restored automatically at $(date -d "@$PANIC_EXPIRY" '+%Y-%m-%d %H:%M'), before this freeze: not the cause."
+        return 0
+    fi
     printf '%s\n' "$KERNEL_EVIDENCE" | grep -aqF 'Kernel panic' || return 0
     local pair
     for pair in 'hung_task_panic=1|blocked for more than|a hung task (D-state > timeout)' \
@@ -1178,7 +1193,7 @@ generate_report() {
     analyze_cpu_freq "$freeze_ts"
     analyze_power "$freeze_ts"
     load_context
-    analyze_panic_posture
+    analyze_panic_posture "$freeze_ts"
 
     local same_boot_info
     same_boot_info=$(check_same_boot_crashes "${ANALYZE_BOOT:-$CURRENT_BOOT}" "${ANALYZE_SESSION:-}")
@@ -1224,6 +1239,13 @@ generate_report() {
         if [ -n "$PANIC_POSTURE" ]; then
             echo "PANIC POSTURE: armed (can turn survivable events into panics): $PANIC_POSTURE"
             [ -z "$PANIC_NOTE" ] || echo "$PANIC_NOTE"
+            if [ -n "$PANIC_EXPIRY" ] && { [ -z "$PANIC_TIMER" ] || [ "$PANIC_TIMER" = active ]; }; then
+                # PANIC_NOTE already says so when the expiry preceded the freeze
+                [ "$PANIC_EXPIRY" -lt "${freeze_ts:-0}" ] || \
+                    echo "  freeze-diag restores safe values automatically at $(date -d "@$PANIC_EXPIRY" '+%Y-%m-%d %H:%M')."
+            else
+                echo "  NO working expiry (none recorded or its timer was not running): these settings stay until changed."
+            fi
             echo "  Recommended safe values: 0 for each (log the event, keep running)."
             echo "  Run: bash diag-harden.sh --relax-panic   (sysctls; cmdline options need a GRUB edit)"
             echo "  Keep them armed only while deliberately capturing a freeze."

@@ -475,21 +475,15 @@ echo 0 | sudo tee /sys/module/nvme_core/parameters/default_ps_max_latency_us
 
 ### Soft Lockup / RCU Stall
 
-If dmesg shows `rcu_sched detected stalls` or `soft lockup`:
+If dmesg shows `rcu_sched detected stalls` or `soft lockup`, the usual first step is to find the cause (GPU, NVMe, memory). If the machine hangs without leaving a record, you can ask the kernel to panic instead, so the freeze is captured. Please do this through the toolkit, which keeps it safe:
 
 ```bash
-# Increase the lockup detection threshold (or enable panic so it reboots instead of hanging):
-echo 1 | sudo tee /proc/sys/kernel/softlockup_panic
-echo 1 | sudo tee /proc/sys/kernel/hardlockup_panic
-echo 1 | sudo tee /proc/sys/kernel/hung_task_panic
-
-# Permanent: add to /etc/sysctl.d/99-freeze.conf:
-kernel.softlockup_panic = 1
-kernel.hardlockup_panic = 1
-kernel.hung_task_panic = 1
+bash diag-harden.sh --panic-on-lockup                      # asks you to confirm, 7 days by default
+bash diag-harden.sh --panic-on-lockup --panic-days=14      # a different period (1-30)
+bash diag-harden.sh --relax-panic                          # cancel at any time
 ```
 
-> Warning: this makes a soft lockup cause an instant reboot instead of a freeze. You lose unsaved work but can recover without a hard reset.
+See [Panic-on-event safety](#panic-on-event-safety) for what this does and why it is time-limited.
 
 ### RAM (Even If BIOS Memtest Passed)
 
@@ -570,9 +564,32 @@ The hook runs `tests/check-sensitive.sh` on every commit. To run manually:
 tests/check-sensitive.sh
 ```
 
+### Panic-on-event safety
+
+Three kernel settings can reboot the machine on events it would otherwise survive:
+
+| Setting | Reboots on |
+|---|---|
+| `kernel.softlockup_panic` | a soft lockup (a CPU stuck in the kernel) |
+| `kernel.hung_task_panic` | a task blocked longer than `kernel.hung_task_timeout_secs` |
+| `kernel.panic_on_oops` | any kernel oops, even one in a driver the system survives |
+
+These events are often harmless and pass on their own. When the settings are on, each one reboots the machine and loses unsaved work, and repeated events can cause a reboot loop. They help only while you are actively capturing a freeze. (`kernel.panic_on_warn` and cmdline options such as `oops=panic` are in the same family; freeze-diag never sets them and reports them if you did.)
+
+freeze-diag therefore treats them with care:
+
+- **You decide.** `diag-harden.sh --panic-on-lockup` (and the matching step of `--fix-all`) shows a warning and arms these settings only after you type `arm` and choose a period. Without a terminal nothing is armed unless you add `--confirm-panic` (optionally `--panic-days=N`). If you decline, the other settings still apply and any of the three left persisted as `1` by an older release is rewritten to `0`.
+- **They never stay indefinitely.** The period is 7 days by default and at most 30. A root-owned systemd unit (`freeze-diag-panic-arm.service`) arms them, also after a reboot, and restores `0` at expiry by itself. The timer is installed and confirmed running before any live value is set; if it cannot start, nothing is armed and safe values are restored. The expiry is capped at 30 days whatever the record says, and the sysctl file only ever persists `0` for these three, so a lost timer fails safe across reboots.
+- **You are told.** `--status` shows each armed setting with its expiry, or that it has no working expiry (no record, or the timer is not running). Every start of the collectors writes a warning to `logs/diag_events.log` and sends a desktop notification while any of them is armed. The session context records the expiry, and `diag-analyze.sh` reports the armed settings, says when a panic followed an event they escalate (likely self-inflicted), and recommends safe values.
+- **Cancel any time:** `bash diag-harden.sh --relax-panic` sets all of them to `0`, removes the timer and keeps `kernel.panic=10`, which only matters after a panic has happened.
+
+`kernel.hardlockup_panic=1` stays on with `--panic-on-lockup`: a hard lockup is a real hang, so a panic there loses nothing.
+
+If a setting is armed by something else (for example your own file in `/etc/sysctl.d/`), freeze-diag cannot expire it. It reports it as armed with no expiry, and recommends `--relax-panic` and removing that line.
+
 ### Kernel hardening safety
 
-`diag-harden.sh` backs up `/etc/default/grub` (`.freeze-diag.<timestamp>`) before each atomic edit and writes sysctl settings to `/etc/sysctl.d/99-zz-freeze-diag.conf`. For experiments, point it at scratch copies with `FD_GRUB_FILE`, `FD_SYSCTL_FILE`, `FD_PROC_SYS`, `FD_PROC_CMDLINE`, `FD_BOOST_*`, `FD_SYSTEMCTL` and `FD_SUDO`.
+`diag-harden.sh` backs up `/etc/default/grub` (`.freeze-diag.<timestamp>`) before each atomic edit and writes sysctl settings to `/etc/sysctl.d/99-zz-freeze-diag.conf`. For experiments, point it at scratch copies with `FD_GRUB_FILE`, `FD_SYSCTL_FILE`, `FD_PROC_SYS`, `FD_PROC_CMDLINE`, `FD_BOOST_*`, `FD_PANIC_UNIT`, `FD_PANIC_STATE`, `FD_PANIC_SCRIPT`, `FD_PANIC_ARM_DAYS`, `FD_SYSTEMCTL` and `FD_SUDO`.
 
 ### Tests
 
