@@ -438,6 +438,61 @@ test_timer_script_armed_branch_and_ceiling() {
     test_end
 }
 
+make_timer_stubs() {
+    mkdir -p "$H_DIR/bin"
+    printf '#!/bin/sh\necho "sysctl $*" >> "%s/calls"\n' "$H_DIR" > "$H_DIR/bin/sysctl"
+    printf '#!/bin/sh\necho "systemctl $*" >> "%s/calls"\n' "$H_DIR" > "$H_DIR/bin/systemctl"
+    printf '#!/bin/sh\nexec /bin/sleep 1\n' > "$H_DIR/bin/sleep"
+    chmod +x "$H_DIR/bin/sysctl" "$H_DIR/bin/systemctl" "$H_DIR/bin/sleep"
+}
+
+test_timer_script_ends_even_if_wall_clock_is_stuck() {
+    test_start "a wall clock that never advances cannot stretch the arming (boot clock bound)"
+    setup_harden
+    PANIC_CONFIRMED=true
+    apply_panic_on_lockup >/dev/null 2>&1 </dev/null
+    make_timer_stubs
+    printf '#!/bin/sh\necho 1700000000\n' > "$H_DIR/bin/date"; chmod +x "$H_DIR/bin/date"
+    echo 1700000002 > "$FD_PANIC_STATE"
+    PATH="$H_DIR/bin:$PATH" timeout 30 sh "$FD_PANIC_SCRIPT"
+    assert_eq 0 "$?" "script ended on its own" || { test_end; return 1; }
+    assert_contains "$(cat "$H_DIR/calls")" "sysctl -w kernel.panic_on_oops=0" "restored" || { test_end; return 1; }
+    [ ! -e "$FD_PANIC_STATE" ] || { echo "state removed"; test_end; return 1; }
+    test_end
+}
+
+test_timer_paths_with_special_characters() {
+    test_start "timer files in a path with spaces and shell/systemd metacharacters still work"
+    setup_harden
+    local d="$H_DIR/we ird&|'dir%x"
+    mkdir -p "$d"
+    PANIC_STATE="$d/s t&ate|.until"; PANIC_SCRIPT="$d/arm it.sh"; PANIC_UNIT="$d/u.service"
+    PANIC_CONFIRMED=true
+    apply_panic_on_lockup >/dev/null 2>&1 </dev/null
+    [ -e "$PANIC_STATE" ] && [ -e "$PANIC_SCRIPT" ] && [ -e "$PANIC_UNIT" ] || { echo "files installed"; test_end; return 1; }
+    assert_contains "$(cat "$PANIC_UNIT")" 'we ird&|'"'"'dir%%x/arm it.sh"' "% doubled for systemd, path quoted" || { test_end; return 1; }
+    make_timer_stubs
+    echo $(( $(date +%s) - 5 )) > "$PANIC_STATE"
+    PATH="$H_DIR/bin:$PATH" sh "$PANIC_SCRIPT"
+    assert_eq 0 "$?" "script runs" || { test_end; return 1; }
+    [ ! -e "$PANIC_STATE" ] || { echo "script found and removed its state file"; test_end; return 1; }
+    assert_contains "$(cat "$H_DIR/calls")" "sysctl -w kernel.hung_task_panic=0"
+    test_end
+}
+
+test_timer_refuses_unquotable_paths() {
+    test_start "a timer path with a newline, quote or backslash arms nothing"
+    setup_harden
+    write_grub 'GRUB_CMDLINE_LINUX=""'
+    PANIC_SCRIPT="$H_DIR/bad\"name.sh"
+    PANIC_CONFIRMED=true
+    local out
+    out=$(apply_panic_on_lockup 2>&1 </dev/null | strip_ansi)
+    assert_contains "$out" "not supported" || { test_end; return 1; }
+    assert_eq 0 "$(cat "$FD_PROC_SYS/kernel/hung_task_panic")" "nothing armed" || { test_end; return 1; }
+    test_end
+}
+
 test_fix_all_does_not_arm_without_confirmation() {
     test_start "--fix-all never arms the timed panics without a confirmation"
     setup_harden

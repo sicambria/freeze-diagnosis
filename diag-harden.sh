@@ -996,7 +996,14 @@ arm_panic_timed() {
         demote_persisted_timed_keys
         return 1
     fi
-    local key i until_epoch tmp script_body days
+    local key i until_epoch tmp script_body days unit_script
+    case "${PANIC_STATE}${PANIC_SCRIPT}${PANIC_UNIT}" in
+        *$'\n'*|*'"'*|*\\*)
+            abort_panic_arm "Paths with a newline, double quote or backslash are not supported for the timer"
+            return 1 ;;
+    esac
+    # systemd expands % and $ in ExecStart
+    unit_script=${PANIC_SCRIPT//%/%%}; unit_script=${unit_script//\$/\$\$}
     days=$(panic_days_norm "$PANIC_ARM_DAYS") || days=7
     PANIC_ARM_DAYS="$days"
     until_epoch=$(( $(date +%s) + days * 86400 ))
@@ -1018,9 +1025,19 @@ u=$(cat "$state" 2>/dev/null || echo 0)
 case "$u" in ''|*[!0-9]*) u=0 ;; esac
 max=$(( $(date +%s) + 30 * 86400 ))
 [ "$u" -le "$max" ] || u=$max
-if [ "$u" -gt "$(date +%s)" ]; then
+now=$(date +%s)
+if [ "$u" -gt "$now" ]; then
     set_all 1
-    while [ "$(date +%s)" -lt "$u" ]; do sleep 30; done
+    # Wall clock ends the arming at the recorded time; the boot-time clock
+    # (/proc/uptime, includes suspend) bounds it too, so a wall-clock step
+    # backwards cannot stretch it.
+    { read -r up _ < /proc/uptime; } 2>/dev/null || up=0
+    stop=$(( ${up%%.*} + u - now ))
+    while [ "$(date +%s)" -lt "$u" ]; do
+        { read -r up _ < /proc/uptime; } 2>/dev/null || break
+        [ "${up%%.*}" -lt "$stop" ] || break
+        sleep 30
+    done
 fi
 set_all 0
 rm -f "$state"
@@ -1039,7 +1056,7 @@ After=systemd-sysctl.service
 
 [Service]
 Type=simple
-ExecStart=/bin/sh "${PANIC_SCRIPT}"
+ExecStart=/bin/sh "${unit_script}"
 
 [Install]
 WantedBy=multi-user.target
