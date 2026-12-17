@@ -651,7 +651,7 @@ show_status() {
     echo ""
     echo -e "${BOLD}Runtime sysctl settings:${NC}"
 
-    local key
+    local key panic_armed=false
     for key in kernel.softlockup_panic kernel.hardlockup_panic kernel.hung_task_panic kernel.panic_on_oops kernel.panic; do
         local want="1"
         [ "$key" = "kernel.panic" ] && want="10"
@@ -662,12 +662,15 @@ show_status() {
         val=$(read_sysctl_val "$key" | head -1)
         if [ "$val" = "$want" ]; then
             ok "${BOLD}${key}${NC} = ${GREEN}${val}${NC}"
+            case "$key" in kernel.softlockup_panic|kernel.hung_task_panic|kernel.panic_on_oops) panic_armed=true ;; esac
         elif [ -n "$val" ]; then
             warn "${BOLD}${key}${NC} = ${RED}${val}${NC}  (hardened value: ${want})"
         else
             warn "${BOLD}${key}${NC} = (unreadable)"
         fi
     done
+
+    $panic_armed && info "Panic-on-event is armed (diagnostic posture): survivable lockups/oops reboot the box. Safe values: $0 --relax-panic"
 
     echo ""
     echo -e "${BOLD}Runtime hardware posture:${NC}"
@@ -868,6 +871,7 @@ apply_relax_panic() {
     set_sysctl_key "kernel.hardlockup_panic" "0" "Recover from hard lockup (no panic)"
     set_sysctl_key "kernel.hung_task_panic" "0"  "Log hung tasks without panicking"
     set_sysctl_key "kernel.panic_on_oops"  "0"  "Contain oops without panicking"
+    set_sysctl_key "kernel.panic_on_warn"  "0"  "Log WARN() without panicking"
     install_sysctl_file
     info "Re-arm diagnostics anytime with: $0 --panic-on-lockup"
 }

@@ -37,7 +37,7 @@ setup_harden() {
     export FD_SUDO=mock_root
     export FD_SYSTEMCTL=mock_systemctl
     local k
-    for k in softlockup_panic hardlockup_panic hung_task_panic panic_on_oops panic; do
+    for k in softlockup_panic hardlockup_panic hung_task_panic panic_on_oops panic_on_warn panic; do
         echo 0 > "$FD_PROC_SYS/kernel/$k"
     done
     echo "quiet" > "$FD_PROC_CMDLINE"
@@ -357,7 +357,8 @@ test_relax_panic_reverses_runtime_and_file() {
         assert_eq 0 "$(cat "$FD_PROC_SYS/kernel/$k")" "$k live" || { test_end; return 1; }
     done
     assert_not_contains "$(cat "$FD_SYSCTL_FILE")" "softlockup_panic=1" || { test_end; return 1; }
-    assert_contains "$(cat "$FD_SYSCTL_FILE")" "kernel.panic_on_oops=0"
+    assert_contains "$(cat "$FD_SYSCTL_FILE")" "kernel.panic_on_oops=0" || { test_end; return 1; }
+    assert_contains "$(cat "$FD_SYSCTL_FILE")" "kernel.panic_on_warn=0"
     test_end
 }
 

@@ -404,6 +404,8 @@ MCE_NEXT_BOOT=""   # "" = not checked, "none" = checked and clean, else the line
 CONTEXT_INFO=""
 THERMAL_INFO=""
 CONTEXT_NOTE=""
+PANIC_POSTURE=""   # panic-on-event settings armed in the analysed session
+PANIC_NOTE=""      # set when a panic follows an event those settings escalate
 GPU_EVIDENCE=""
 OOM_EVIDENCE=""
 NVME_EVIDENCE=""
@@ -413,7 +415,7 @@ reset_analysis_state() {
     SCORE_THERMAL=0; SCORE_LEAK=0; SCORE_KERNEL=0
     GPU_POWER_ANOMALY=0; PROCESS_TRIGGER=""
     KERNEL_EVIDENCE=""; PSTORE_INFO=""; CPU_FREQ_INFO=""; CONTEXT_INFO=""; MCE_NEXT_BOOT=""; POWER_INFO=""
-    THERMAL_INFO=""; CONTEXT_NOTE=""
+    THERMAL_INFO=""; CONTEXT_NOTE=""; PANIC_POSTURE=""; PANIC_NOTE=""
     GPU_EVIDENCE=""; OOM_EVIDENCE=""; NVME_EVIDENCE=""
 }
 
@@ -677,10 +679,44 @@ analyze_cpu_freq() {
     fi
 }
 
+# ---- Panic posture: settings that turn survivable events into panics ----
+# Read from the session's context snapshot (sysctl `key = value` lines and
+# the cmdline). hardlockup_panic is left out: a hard lockup is a real hang.
+panic_posture_from_context() {
+    local ctx="$1" k v cmd w
+    PANIC_POSTURE=""
+    for k in softlockup_panic hung_task_panic panic_on_oops panic_on_warn; do
+        v=$(grep -a -m1 "^kernel\.$k = " "$ctx" 2>/dev/null || true)
+        [ "${v##*= }" = 1 ] && PANIC_POSTURE+="${PANIC_POSTURE:+ }kernel.$k=1"
+    done
+    cmd=$(grep -a -m1 '^cmdline' "$ctx" 2>/dev/null || true)
+    for w in oops=panic panic_on_warn=1 softlockup_panic=1 hung_task_panic=1; do
+        case " $cmd " in *" $w "*) PANIC_POSTURE+="${PANIC_POSTURE:+ }cmdline:$w" ;; esac
+    done
+    return 0
+}
+
+# Plain call (sets PANIC_NOTE) after analyze_kernel_faults: a "Kernel panic"
+# preceded by the very event an armed setting escalates is self-inflicted.
+analyze_panic_posture() {
+    PANIC_NOTE=""
+    [ -n "$PANIC_POSTURE" ] || return 0
+    printf '%s\n' "$KERNEL_EVIDENCE" | grep -aqF 'Kernel panic' || return 0
+    local pair
+    for pair in 'hung_task_panic=1|blocked for more than|a hung task (D-state > timeout)' \
+                'softlockup_panic=1|soft lockup - CPU|a soft lockup' \
+                'panic_on_oops=1|Oops[: -]|a kernel oops'; do
+        [[ "$PANIC_POSTURE" == *"${pair%%|*}"* ]] || continue
+        pair=${pair#*|}
+        printf '%s\n' "$KERNEL_EVIDENCE" | grep -aqE "${pair%%|*}" || continue
+        PANIC_NOTE+="${PANIC_NOTE:+$'\n'}  The panic followed ${pair#*|} that an armed setting escalates: likely self-inflicted, the event itself may have been survivable."
+    done
+}
+
 # ---- Context snapshot of the analyzed session ----
 load_context() {
     local id="${ANALYZE_SESSION:-}" ctx="" b
-    CONTEXT_NOTE=""
+    CONTEXT_NOTE=""; PANIC_POSTURE=""
     if [ -n "$id" ]; then
         ctx="$FD_LOGS/context_${id}.log"
         if [ ! -f "$ctx" ]; then
@@ -694,6 +730,7 @@ load_context() {
     fi
     if [ -n "$ctx" ] && [ -f "$ctx" ]; then
         CONTEXT_INFO=$(grep -aE '^(Linux|cmdline|bios_version|bios_date|microcode|boost|governor|tainted|amd_pstate|idle_driver|power_supplies)' "$ctx" 2>/dev/null | sed 's/^/  /' || true)
+        panic_posture_from_context "$ctx"
     elif [ -n "$id" ]; then
         CONTEXT_NOTE="  (no context snapshot recorded for this session)"
     fi
@@ -1141,6 +1178,7 @@ generate_report() {
     analyze_cpu_freq "$freeze_ts"
     analyze_power "$freeze_ts"
     load_context
+    analyze_panic_posture
 
     local same_boot_info
     same_boot_info=$(check_same_boot_crashes "${ANALYZE_BOOT:-$CURRENT_BOOT}" "${ANALYZE_SESSION:-}")
@@ -1182,6 +1220,13 @@ generate_report() {
         elif [ -n "$CONTEXT_NOTE" ]; then
             echo "SESSION CONTEXT"
             echo "$CONTEXT_NOTE"
+        fi
+        if [ -n "$PANIC_POSTURE" ]; then
+            echo "PANIC POSTURE: armed (can turn survivable events into panics): $PANIC_POSTURE"
+            [ -z "$PANIC_NOTE" ] || echo "$PANIC_NOTE"
+            echo "  Recommended safe values: 0 for each (log the event, keep running)."
+            echo "  Run: bash diag-harden.sh --relax-panic   (sysctls; cmdline options need a GRUB edit)"
+            echo "  Keep them armed only while deliberately capturing a freeze."
         fi
         echo ""
 

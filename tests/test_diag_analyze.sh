@@ -2012,6 +2012,52 @@ test_find_freeze_time_uses_crash_bundle_heartbeat() {
 }
 
 # ═══════════════════════════════════════════════════════════════════
+#  PANIC POSTURE
+# ═══════════════════════════════════════════════════════════════════
+test_panic_posture_armed_and_self_inflicted() {
+    test_start "armed panic settings are read from context; panic after a hung task is flagged self-inflicted"
+    source_deps
+    reset_scores
+    ANALYZE_SESSION="ps_1"
+    mkdir -p "$FD_LOGS"
+    cat > "$FD_LOGS/context_ps_1.log" <<EOF
+Linux version 6.2.0-arch
+cmdline: BOOT_IMAGE=/vmlinuz-linux quiet oops=panic
+kernel.hung_task_panic = 1
+kernel.softlockup_panic = 0
+kernel.panic_on_oops = 1
+kernel.hardlockup_panic = 1
+EOF
+    load_context
+    assert_contains "$PANIC_POSTURE" "kernel.hung_task_panic=1" || { test_end; return 1; }
+    assert_contains "$PANIC_POSTURE" "kernel.panic_on_oops=1" || { test_end; return 1; }
+    assert_contains "$PANIC_POSTURE" "cmdline:oops=panic" || { test_end; return 1; }
+    assert_not_contains "$PANIC_POSTURE" "softlockup" "off setting not reported" || { test_end; return 1; }
+    assert_not_contains "$PANIC_POSTURE" "hardlockup" "hard lockup is a real hang" || { test_end; return 1; }
+    KERNEL_EVIDENCE=$'INFO: task foo:1 blocked for more than 60 seconds.\nKernel panic - not syncing: hung_task: blocked tasks'
+    analyze_panic_posture
+    assert_contains "$PANIC_NOTE" "hung task" "note names the escalated event" || { test_end; return 1; }
+    assert_not_contains "$PANIC_NOTE" "oops" "no oops line, no oops note"
+    test_end
+}
+
+test_panic_posture_quiet_when_safe() {
+    test_start "no posture or note when panic settings are 0 or no panic happened"
+    source_deps
+    reset_scores
+    ANALYZE_SESSION="ps_2"
+    mkdir -p "$FD_LOGS"
+    printf 'cmdline: quiet\nkernel.hung_task_panic = 0\nkernel.panic_on_warn = 0\n' > "$FD_LOGS/context_ps_2.log"
+    load_context
+    assert_empty "$PANIC_POSTURE" || { test_end; return 1; }
+    PANIC_POSTURE="kernel.hung_task_panic=1"
+    KERNEL_EVIDENCE="INFO: task foo:1 blocked for more than 60 seconds."
+    analyze_panic_posture
+    assert_empty "$PANIC_NOTE" "armed but no panic: posture only, no note"
+    test_end
+}
+
+# ═══════════════════════════════════════════════════════════════════
 #  RUN
 # ═══════════════════════════════════════════════════════════════════
 run_tests "$0"

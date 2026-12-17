@@ -521,8 +521,9 @@ write_context_snapshot() {
         echo "idle_driver: $(cat /sys/devices/system/cpu/cpuidle/current_driver 2>/dev/null) / $(cat /sys/devices/system/cpu/cpuidle/current_governor 2>/dev/null) states=$(cat /sys/devices/system/cpu/cpu0/cpuidle/state*/name 2>/dev/null | tr '\n' ',')"
         echo "power_supplies: $(cat /sys/class/power_supply/*/type 2>/dev/null | sort | uniq -c | tr -s ' \n' ' ')"
         echo "--- PANIC POSTURE (sysctl) ---"
-        sysctl kernel.panic kernel.panic_on_oops kernel.softlockup_panic \
-               kernel.hardlockup_panic kernel.hung_task_panic 2>/dev/null
+        sysctl kernel.panic kernel.panic_on_oops kernel.panic_on_warn \
+               kernel.softlockup_panic kernel.hardlockup_panic kernel.hung_task_panic \
+               kernel.hung_task_timeout_secs kernel.watchdog_thresh 2>/dev/null
         echo "--- AMDGPU MODULE PARAMS ---"
         for p in gpu_recovery lockup_timeout; do
             echo "$p: $(cat "/sys/module/amdgpu/parameters/$p" 2>/dev/null)"
