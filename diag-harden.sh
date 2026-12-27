@@ -80,6 +80,10 @@ PANIC_UNIT="${FD_PANIC_UNIT:-/etc/systemd/system/freeze-diag-panic-arm.service}"
 PANIC_STATE="${FD_PANIC_STATE:-/var/lib/freeze-diag/panic-arm.until}"
 PANIC_SCRIPT="${FD_PANIC_SCRIPT:-/var/lib/freeze-diag/panic-arm.sh}"
 PANIC_MAX_DAYS=30
+# kdump-tools sets kernel.panic_on_oops=1 every time it loads its crash kernel,
+# after sysctl.d is applied; a unit drop-in puts it back to 0.
+KDUMP_CONFIG="${FD_KDUMP_CONFIG:-/usr/sbin/kdump-config}"
+KDUMP_DROPIN="${FD_KDUMP_DROPIN:-/etc/systemd/system/kdump-tools.service.d/no-oops-panic.conf}"
 # Normalise a day count to 1..PANIC_MAX_DAYS (leading zeros are decimal);
 # prints it, or fails when it is not such a number.
 panic_days_norm() {
@@ -698,6 +702,10 @@ show_status() {
         fi
     done
 
+    if [ -e "$KDUMP_CONFIG" ] && [ ! -e "$KDUMP_DROPIN" ]; then
+        warn "kdump-tools sets panic_on_oops=1 at every boot. Fix: $0 --relax-panic"
+    fi
+
     if [ "$panic_armed" = true ]; then
         local until_epoch
         until_epoch=$(panic_expiry)
@@ -1052,7 +1060,7 @@ SCRIPTEOF
     cat > "$tmp" <<UNITEOF
 [Unit]
 Description=Time-limited panic-on-event arming (freeze-diag harden)
-After=systemd-sysctl.service
+After=systemd-sysctl.service kdump-tools.service
 
 [Service]
 Type=simple
@@ -1084,6 +1092,24 @@ UNITEOF
     info "Cancel earlier: $0 --relax-panic"
 }
 
+# No-op without kdump-tools. The drop-in is never removed: while panics are
+# armed the timer unit starts after kdump-tools and sets 1 again, and after the
+# expiry nothing may bring panic_on_oops=1 back.
+install_kdump_override() {
+    [ -e "$KDUMP_CONFIG" ] || return 0
+    local tmp
+    tmp=$(make_tmp)
+    printf '[Service]\nExecStartPost=/usr/sbin/sysctl -w kernel.panic_on_oops=0\n' > "$tmp"
+    if run_root mkdir -p "$(dirname "$KDUMP_DROPIN")" \
+        && install_root_file "$tmp" "$KDUMP_DROPIN" 0644 \
+        && run_root $SYSTEMCTL daemon-reload > /dev/null 2>&1; then
+        ok "kdump-tools override installed: panic_on_oops stays 0 after boot"
+    else
+        warn "Could not install $KDUMP_DROPIN: kdump-tools will set panic_on_oops=1 again at boot"
+    fi
+    rm -f "$tmp"
+}
+
 apply_relax_panic() {
     header "Relax: panic-on-lockup posture → recover instead of reboot"
     echo -e "  The inverse of --panic-on-lockup. Once the system has proven"
@@ -1101,6 +1127,7 @@ apply_relax_panic() {
     set_sysctl_key "kernel.panic_on_oops"  "0"  "Contain oops without panicking"
     set_sysctl_key "kernel.panic_on_warn"  "0"  "Log WARN() without panicking"
     install_sysctl_file
+    install_kdump_override
     remove_panic_timer
     info "Re-arm diagnostics anytime with: $0 --panic-on-lockup"
 }
@@ -1124,6 +1151,7 @@ apply_panic_on_lockup() {
     # The reboot delay goes first: a panic with the default delay of 0 hangs
     set_sysctl_key "kernel.panic" "10" "Reboot 10s after a kernel panic"
     set_sysctl_key "kernel.hardlockup_panic" "1" "Panic on hard lockup (NMI watchdog)"
+    install_kdump_override
     arm_panic_timed || true
     install_sysctl_file
 
@@ -1270,6 +1298,10 @@ dry_run() {
             has_changes=true
         fi
     done
+    if [ -e "$KDUMP_CONFIG" ] && [ ! -e "$KDUMP_DROPIN" ]; then
+        warn "kdump-tools sets panic_on_oops=1 at boot → override ${KDUMP_DROPIN} would be installed"
+        has_changes=true
+    fi
     info "softlockup/hung_task/oops panics: --fix-all would ask for your confirmation and arm them for ${PANIC_ARM_DAYS} day(s) only"
     dry_param "panic=10"
     echo ""
@@ -1313,7 +1345,8 @@ show_help() {
     echo "  --enable-iommu-strict     GRUB iommu.strict=1 — rogue device DMA becomes"
     echo "                            visible AMD-Vi IO_PAGE_FAULTs instead of silent corruption"
     echo "  --relax-panic             Revert panic-on-lockup posture once the system is"
-    echo "                            proven stable (recover in place instead of rebooting)"
+    echo "                            proven stable (recover in place instead of rebooting;"
+    echo "                            also overrides kdump-tools re-arming oops panics)"
     echo ""
     echo "  --help                    Show this message"
     echo ""

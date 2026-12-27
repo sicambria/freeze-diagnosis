@@ -39,6 +39,8 @@ setup_harden() {
     export FD_PANIC_UNIT="$H_DIR/sysd/freeze-diag-panic-arm.service"
     export FD_PANIC_STATE="$H_DIR/state/panic-arm.until"
     export FD_PANIC_SCRIPT="$H_DIR/state/panic-arm.sh"
+    export FD_KDUMP_CONFIG="$H_DIR/kdump-config"   # absent unless a test creates it
+    export FD_KDUMP_DROPIN="$H_DIR/sysd/kdump-tools.service.d/no-oops-panic.conf"
     local k
     for k in softlockup_panic hardlockup_panic hung_task_panic panic_on_oops panic_on_warn panic hung_task_timeout_secs; do
         echo 0 > "$FD_PROC_SYS/kernel/$k"
@@ -531,6 +533,27 @@ test_relax_panic_removes_timer() {
     [ ! -e "$FD_PANIC_UNIT" ] && [ ! -e "$FD_PANIC_STATE" ] && [ ! -e "$FD_PANIC_SCRIPT" ] || { echo "timer gone"; test_end; return 1; }
     assert_eq 0 "$(cat "$FD_PROC_SYS/kernel/softlockup_panic")" "live back to 0" || { test_end; return 1; }
     assert_contains "$(cat "$H_DIR/systemctl_calls")" "disable --now freeze-diag-panic-arm.service"
+    test_end
+}
+
+test_kdump_override_installed_and_kept() {
+    test_start "with kdump-tools, relax and arm install the panic_on_oops=0 override"
+    setup_harden
+    write_grub 'GRUB_CMDLINE_LINUX=""'
+    apply_relax_panic >/dev/null 2>&1
+    [ ! -e "$FD_KDUMP_DROPIN" ] || { echo "no drop-in without kdump-tools"; test_end; return 1; }
+    : > "$FD_KDUMP_CONFIG"
+    local out
+    out=$(show_status 2>&1 | strip_ansi)
+    assert_contains "$out" "kdump-tools sets panic_on_oops=1" || { test_end; return 1; }
+    out=$(dry_run 2>&1 | strip_ansi)
+    assert_contains "$out" "would be installed" "dry-run announces the override" || { test_end; return 1; }
+    apply_relax_panic >/dev/null 2>&1
+    assert_contains "$(cat "$FD_KDUMP_DROPIN")" "panic_on_oops=0" || { test_end; return 1; }
+    PANIC_CONFIRMED=true
+    apply_panic_on_lockup >/dev/null 2>&1 </dev/null
+    [ -e "$FD_KDUMP_DROPIN" ] || { echo "drop-in kept while armed"; test_end; return 1; }
+    assert_contains "$(cat "$FD_PANIC_UNIT")" "kdump-tools.service" "timer starts after kdump"
     test_end
 }
 
