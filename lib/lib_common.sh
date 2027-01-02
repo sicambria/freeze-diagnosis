@@ -172,6 +172,9 @@ size_check_and_prune() {
             total_kb=$((total_kb - fkb))
             [ "$total_kb" -le "$target_kb" ] && break
         done
+    # Files that remain may still exceed the target (the directory itself takes
+    # space); that is not an error.
+    return 0
 }
 
 # ---- Find target processes ----

@@ -478,14 +478,18 @@ test_collector_heartbeat_rolls_segment() {
     source "$REPO_LIB/collector_heartbeat.sh"
     local rc=0
     SEGMENT=1
+    # A fixed clock: with the real one, a second can pass between two lines.
+    local fake_now=1000
+    ts_epoch() { echo "$fake_now"; }
     open_segment heartbeat 1
     local first="$FD_CURRENT_SEGMENT"
     heartbeat_step
-    sleep 1.2
+    fake_now=1001
     heartbeat_step
     assert_ne "$first" "$FD_CURRENT_SEGMENT" "moved to a new segment file" || rc=1
     assert_eq "1" "$(wc -l < "$first")" "first file has the first beat" || rc=1
     assert_eq "1" "$(wc -l < "$FD_CURRENT_SEGMENT")" "second file has the second beat" || rc=1
+    source "$REPO_LIB/lib_common.sh"   # the real clock again
     [ "$rc" -eq 0 ]
     test_end
 }

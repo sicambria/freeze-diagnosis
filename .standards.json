@@ -1,0 +1,8 @@
+{
+  "profile": "code",
+  "paths": {
+    "roadmap": "ROADMAP.md",
+    "decisions": "docs/decisions",
+    "plans": "docs/plans"
+  }
+}
